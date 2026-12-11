@@ -877,9 +877,11 @@ function trTick(key) { const el = $('trload'); if (!el || el.classList.contains(
   $('trText').textContent = '正在前往「' + name + '」… ' + Math.min(99, pct) + '%（最多再等 ' + secs + ' 秒）'; $('trBar').firstChild.style.width = Math.min(99, pct) + '%'; }
 setInterval(() => { if (R.trActive && R.transitioning) trTick(R.trKey); }, 250);
 function endTransition(id) { if (id !== R.trId) return false; R.trActive = false; trUI(false); return true; }
+setInterval(() => { if (!R.goQ || !R.started) return; if (performance.now() - R.goQ.t > 60000) { R.goQ = null; return; } if (R.transitioning || R.dying) return; const q = R.goQ; R.goQ = null; try { go(q.key, q.spawnKey, q.after, q.delay); } catch (e) { console.warn('queued go', e); } }, 120);
 function cancelTransition(why) { if (!R.trActive) return; R.trId++; R.trActive = false; trUI(false); const f = $('fade'); f.style.opacity = 0; R.transitioning = false; WD.trT = 0; if (why === 'watchdog') toast('地图加载太久，已回到原来的地方', 2000, true); }
 function go(key, spawnKey, after, delay) {
-  if (R.transitioning) return; R.transitioning = true; const id = R.trId = (R.trId || 0) + 1; R.trActive = true; R.trKey = key; R.trT0 = performance.now(); sfx.whoosh(); closeMenu(); closeCard(); closeDlg();
+  if (R.transitioning) { R.goQ = { key, spawnKey, after, delay, t: performance.now() }; return; } // v0.4.8: queue instead of dropping; latest request wins
+  R.transitioning = true; const id = R.trId = (R.trId || 0) + 1; R.trActive = true; R.trKey = key; R.trT0 = performance.now(); sfx.whoosh(); closeMenu(); closeCard(); closeDlg();
   const f = $('fade'); f.style.opacity = 1;
   const mp = monsReady(SCN[key] && SCN[key].def.region); let mpDone = false; mp.then(() => mpDone = true); setTimeout(() => { if (!mpDone && id === R.trId) toast('正在加载该区域的怪物…', 2500); }, 1200);
   setTimeout(() => { if (id === R.trId && R.trActive) trUI(true, key); }, 350);
