@@ -26,7 +26,7 @@ window.SCENE_DEFS = {
     zones: [{ x: 720, y: 801, r: 50, mons: [1, 4], n: 3 }, { x: 880, y: 620, r: 50, mons: [2, 5], n: 2 }, { x: 520, y: 430, r: 50, mons: [3, 1], n: 3 },
       { x: 760, y: 420, r: 50, mons: [4, 2], n: 2 }, { x: 450, y: 301, r: 50, mons: [5, 3], n: 2 }, { x: 700, y: 250, r: 50, mons: [1, 2], n: 3 }, { x: 900, y: 274, r: 40, mons: [3, 4], n: 2 }],
     npcs: [{ id: 'girl', name: '小花', img: 'npcgirl', h: 100, x: 650, y: 745 }],
-    gather: [{ id: 'g_h1', item: 'herb', x: 789, y: 746 }, { id: 'g_h2', item: 'herb', x: 450, y: 422 }, { id: 'g_h3', item: 'herb', x: 640, y: 250 }]
+    gather: [{ id: 'g_s1', item: 'stone_g', n: 2, x: 636, y: 797 }, { id: 'g_s2', item: 'stone_b', n: 1, x: 730, y: 670 }, { id: 'g_s3', item: 'stone_b', n: 1, x: 566, y: 380 }, { id: 'g_s4', item: 'stone_p', n: 1, x: 794, y: 277 }, { id: 'g_h1', item: 'herb', x: 789, y: 746 }, { id: 'g_h2', item: 'herb', x: 450, y: 422 }, { id: 'g_h3', item: 'herb', x: 640, y: 250 }]
   },
   town: {
     title: '风车小镇', biome: 'town', region: 'town', outdoor: true, safe: true, level: 1, src: [1500, 1000], scale: 2, actor: 1,

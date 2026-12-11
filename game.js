@@ -1,279 +1,4 @@
-(() => {
-'use strict';
-/* ================= core ================= */
-const $ = id => document.getElementById(id);
-const canvas = $('c'), ctx = canvas.getContext('2d');
-const Q = new URLSearchParams(location.search);
-const OUT = '#2b1a10', FONT = '"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif';
-const DAY = Number(Q.get('day')) || 300;      // seconds per in-game day
-const GROW = Number(Q.get('grow')) || 90;     // seconds for a crop to ripen
-const SAVE_KEY = 'xmx_v04_save', SET_KEY = 'xmx_v04_settings';
-let W = 0, H = 0, DPR = 1, zoom = 1;
-function resize() { DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight; canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR); zoom = Q.get('zoom') ? Number(Q.get('zoom')) : Math.max(0.55, Math.min(1.3, H / 700)); }
-addEventListener('resize', resize); resize();
-const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
-const rnd = (a, b) => a + Math.random() * (b - a);
-const pick = a => a[Math.floor(Math.random() * a.length)];
-
-/* ================= data ================= */
-const { ITEMS, MON, SHOP, STONES, CATS } = window.DATA;
-const CRIT = { moss: { n: '苔藓团子', sit: 'petSit', walk: 'petWalk', sleep: 'petSleep', w: 54, walkFacesRight: true } };
-const IMG_FILES = {
-  girlFront: 'assets/g3_0.png', girlSide: 'assets/g3_1.png', girlBack: 'assets/g3_2.png',
-  petSit: 'assets/pet_sit.png', petWalk: 'assets/pet_walk.png', petSleep: 'assets/pet_sleep.png',
-  chief: 'assets/chief_0.png', npcgirl: 'assets/npcgirl_0.png', merchant: 'assets/merchant_0.png', merchantWalk: 'assets/merchant_1.png',
-  npcSnow: 'assets/npc_snow.png', npcLava: 'assets/npc_lava.png', icons: 'assets/icons.png'
-};
-const STONE_IMG = { stone_g: 'green', stone_b: 'blue', stone_p: 'purple', stone_o: 'orange', stone_r: 'red' };
-const IM = {}, MIMG = {};
-window.assetURL = (s) => assetURL(s);
-const B64MODE = /\.xhtml($|[?#])/i.test(location.pathname) || /[?&]b64=1/.test(location.search);
-const b64cache = {};
-const sleep = ms => new Promise(r => setTimeout(r, ms));
-const assetFail = {}; // src -> last error
-// ---- China-friendly asset loading: mirror hosts, limited concurrency, stall (not total) timeout, boot progress ----
-const BOOT = { on: true, total: 0, done: 0, bytes: 0 };
-function bootMsg() { if (!BOOT.on) return; const el = document.getElementById('loadMsg'); if (!el) return; const p = BOOT.total ? Math.min(99, Math.floor(BOOT.done / BOOT.total * 100)) : 0; el.textContent = '加载中… ' + p + '%（已下载 ' + (BOOT.bytes / 1048576).toFixed(1) + ' MB）'; }
-const JSD = /^\/gh\//.test(location.pathname);
-const MIRROR_DEFAULT = ['testingcf.jsdelivr.net', 'gcore.jsdelivr.net', 'cdn.jsdelivr.net', 'jsd.onmicrosoft.cn', 'fastly.jsdelivr.net'];
-let HOSTS = JSD ? [location.host].concat(MIRROR_DEFAULT.filter(h => h !== location.host)) : [location.host];
-let hostsReady = null;
-function rankHosts() { // race a tiny file on every mirror, fastest first
-  if (hostsReady) return hostsReady;
-  if (!JSD) return hostsReady = Promise.resolve(HOSTS);
-  const t0 = performance.now(), times = {};
-  const probes = HOSTS.map(h => { const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null; const tm = setTimeout(() => ctl && ctl.abort(), 6000);
-    return fetch(mirrorURL('data.js', h), ctl ? { signal: ctl.signal } : undefined).then(r => r.ok ? r.text() : Promise.reject(0)).then(t => { if (t.length > 100) times[h] = performance.now() - t0; }).catch(() => {}).finally(() => clearTimeout(tm)); });
-  return hostsReady = Promise.race([Promise.all(probes), sleep(6500)]).then(() => { const ok = HOSTS.filter(h => times[h] != null).sort((a, b) => times[a] - times[b]); HOSTS = ok.concat(HOSTS.filter(h => times[h] == null)); window.ASSET_HOSTS = HOSTS.slice(); return HOSTS; });
-}
-function mirrorURL(src, host) { const u = new URL(src, location.href); if (host) u.host = host; return u.href; }
-let active = 0; const waiters = [];
-async function slot() { if (active >= 6) await new Promise(r => waiters.push(r)); active++; }
-function unslot() { active--; const w = waiters.shift(); if (w) w(); }
-async function fetchText(url) { // abort only when the download stalls for 20s (slow but moving downloads are fine), hard cap 3 min
-  const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null; let stall = null;
-  const kick = () => { if (!ctl) return; clearTimeout(stall); stall = setTimeout(() => ctl.abort(), 20000); };
-  const hard = ctl ? setTimeout(() => ctl.abort(), 180000) : null;
-  try {
-    kick();
-    const r = await fetch(url, ctl ? { signal: ctl.signal } : undefined);
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    if (!r.body || !r.body.getReader || typeof TextDecoder === 'undefined') { const t = await r.text(); BOOT.bytes += t.length; return t; }
-    const rd = r.body.getReader(), dec = new TextDecoder(); let out = '';
-    for (;;) { const { done, value } = await rd.read(); if (done) break; kick(); BOOT.bytes += value.length; out += dec.decode(value, { stream: true }); bootMsg(); }
-    return out + dec.decode();
-  } finally { clearTimeout(stall); if (hard) clearTimeout(hard); }
-}
-async function fetchB64(src, tries) {
-  tries = Math.max(tries || 4, Math.min(HOSTS.length + 1, 6)); let lastErr;
-  if (BOOT.on) { BOOT.total++; bootMsg(); }
-  await rankHosts();
-  await slot();
-  try {
-    for (let i = 0; i < tries; i++) {
-      const host = HOSTS[i % HOSTS.length];
-      try {
-        const t = (await fetchText(mirrorURL(src + '.b64', host) + (i >= HOSTS.length ? '?r=' + i : ''))).trim();
-        if (t.length < 16 || !/^[A-Za-z0-9+/=]+$/.test(t.slice(0, 64))) throw new Error('内容异常');
-        const bin = atob(t), u = new Uint8Array(bin.length); for (let j = 0; j < bin.length; j++) u[j] = bin.charCodeAt(j);
-        if (i && HOSTS[0] !== host) { HOSTS.splice(HOSTS.indexOf(host), 1); HOSTS.unshift(host); } // promote the mirror that worked
-        return u;
-      } catch (e) { lastErr = e; if (i < tries - 1) await sleep(Math.min(4000, 400 * Math.pow(2, i))); }
-    }
-    throw new Error('加载失败 ' + src + '（' + (lastErr && lastErr.message || lastErr) + '）');
-  } finally { unslot(); if (BOOT.on) { BOOT.done++; bootMsg(); } }
-}
-async function assetURL(src) {
-  if (!B64MODE || /^data:/.test(src)) return src;
-  if (b64cache[src]) return b64cache[src];
-  const u = await fetchB64(src);
-  return b64cache[src] = URL.createObjectURL(new Blob([u], { type: /\.jpe?g$/i.test(src) ? 'image/jpeg' : 'image/png' }));
-}
-function loadImgURL(url, label) { return new Promise((res, rej) => { const im = new Image(); im.onload = () => { if (!im.naturalWidth) return rej(new Error('解码失败 ' + label)); res(im); }; im.onerror = () => rej(new Error('加载失败 ' + label)); im.src = url; }); }
-async function loadImgRetry(src, tries) {
-  tries = tries || 3; let err;
-  for (let i = 0; i < tries; i++) {
-    try {
-      if (B64MODE) { const u = await fetchB64(src, 3); const url = URL.createObjectURL(new Blob([u], { type: /\.jpe?g$/i.test(src) ? 'image/jpeg' : 'image/png' })); try { return await loadImgURL(url, src); } catch (e) { URL.revokeObjectURL(url); throw e; } }
-      return await loadImgURL(src + (i ? '?r=' + i : ''), src);
-    } catch (e) { err = e; await sleep(500 * (i + 1)); }
-  }
-  throw err;
-}
-function loadImg(src) { return assetURL(src).then(url => new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => rej(new Error('加载失败 ' + src)); im.src = url; })); }
-function maskFrom(im) {
-  const c = document.createElement('canvas'); c.width = im.width; c.height = im.height;
-  const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(im, 0, 0);
-  const d = g.getImageData(0, 0, im.width, im.height).data, m = new Uint8Array(im.width * im.height);
-  for (let i = 0; i < m.length; i++) m[i] = d[i * 4] > 128 ? 1 : 0;
-  return { w: im.width, h: im.height, d: m };
-}
-const SCN = {}; // runtime scenes built from window.SCENE_DEFS
-async function loadAll() {
-  const jobs = Object.entries(IMG_FILES).map(async ([k, s]) => { IM[k] = await loadImg(s); });
-  await rankHosts(); const getJSON = async (p) => { for (const h of HOSTS) { try { return JSON.parse(await fetchText(mirrorURL(p, h))); } catch (e) {} } return {}; };
-  const fg = await getJSON('assets/fg.json');
-  const meta = await getJSON('assets/v04/mon/meta.json');
-  const later = {}; // monsters of regions other than the first one load after boot (smaller first download)
-  for (const [id, files] of Object.entries(meta)) { MIMG[id] = []; const reg = id.split('_')[0]; const job = () => Promise.all(files.map((f, i) => loadImg('assets/v04/mon/' + f).then(im => MIMG[id][i] = im)));
-    if (reg === 'grass') jobs.push(job()); else (later[reg] = later[reg] || []).push(job); }
-  LATER_MONS = later;
-  for (const [k, f] of Object.entries(STONE_IMG)) jobs.push(loadImg('assets/v04/stones/' + f + '.png').then(im => IM[k] = im).catch(() => {}));
-  for (const [key, def] of Object.entries(window.SCENE_DEFS)) {
-    const k = def.scale, s = { key, def, k, ww: def.src[0] * k, wh: def.src[1] * k, fg: [], A: def.actor || 1 };
-    SCN[key] = s;
-    jobs.push(loadImg(def.mask).then(im => s.mask = maskFrom(im)));
-    if (def.hot) jobs.push(loadImg(def.hot).then(im => s.hot = maskFrom(im)));
-    for (const p of (fg[def.fgKey] || [])) jobs.push(loadImg('assets/' + p.f).then(im => s.fg.push({ im, x: p.x * k, y: p.y * k, w: p.w * k, h: p.h * k, base: p.base * k })));
-  }
-  await Promise.all(jobs);
-  await ensureBg('home');
-  BOOT.on = false;
-  for (const [reg, list] of Object.entries(LATER_MONS)) MONP[reg] = (async () => { for (let a = 0; a < 4; a++) { try { await Promise.all(list.map(f => f())); return; } catch (e) { await sleep(3000); } } })();
-}
-let LATER_MONS = {}; const MONP = {};
-const monsReady = (reg) => MONP[reg] || Promise.resolve();
-// backgrounds are big: load lazily, keep at most 2 decoded
-const bgOrder = [];
-let TILEMAN = null;
-const bgState = {}; // key -> {status:'loading'|'ok'|'low'|'fail', done, total, err}
-const isMobileLike = () => Q.get('low') === '1' ? true : (matchMedia('(pointer: coarse)').matches && Math.min(innerWidth, innerHeight) <= 500 && Math.max(innerWidth, innerHeight) <= 1000);
-async function loadManifest() { if (TILEMAN) return TILEMAN; for (let i = 0; i < 3; i++) { try { await rankHosts(); TILEMAN = JSON.parse(await fetchText(mirrorURL('assets/tiles/manifest.json', HOSTS[i % HOSTS.length]) + (i >= HOSTS.length ? '?r=' + i : ''))); return TILEMAN; } catch (e) { await sleep(500 * (i + 1)); } } TILEMAN = {}; return TILEMAN; }
-function bgProgress(key) { const st = bgState[key]; const el = document.getElementById('bgload'); if (!el) return; if (!st || st.status === 'ok' || (st.status === 'low' && st.done >= st.total)) { if (!st || st.status !== 'fail') el.classList.add('hidden'); } }
-function setBgUI(key) {
-  const el = document.getElementById('bgload'); if (!el) return; const st = bgState[key];
-  if (!st || R.scene && key !== R.scene) { el.classList.add('hidden'); return; }
-  if (st.status === 'ok') { el.classList.add('hidden'); return; }
-  el.classList.remove('hidden');
-  if (st.status === 'fail') el.innerHTML = '地图背景加载失败 <button id="bgRetry">点此重试</button>';
-  else el.textContent = '地图加载中… ' + (st.total ? Math.floor(st.done / st.total * 100) : 0) + '%';
-  const b = document.getElementById('bgRetry'); if (b) b.onclick = () => { bgState[key] = null; s_reset(key); ensureBg(key).catch(() => {}); };
-}
-function s_reset(key) { const s = SCN[key]; if (s && s.bg && s.bg.failed) s.bg = null; }
-async function ensureBg(key) {
-  const s = SCN[key];
-  if (s.bg && !s.bg.failed && (s.bg.complete || s.bg.loading)) { bgOrder.splice(bgOrder.indexOf(key), 1); bgOrder.push(key); if (s.bg.failedTiles && !s.bg.loading) retryTiles(key); return; }
-  if (s.bgPromise) return s.bgPromise;
-  s.bgPromise = (async () => {
-    const man = await loadManifest(); const info = man[s.def.bg];
-    const st = bgState[key] = { status: 'loading', done: 0, total: info ? info.tiles.length : 1 };
-    setBgUI(key);
-    const bg = { tiled: true, w: 0, h: 0, tiles: [], low: null, complete: false, loading: true, failed: false, failedTiles: false };
-    s.bg = bg;
-    if (!info) { // no tiles: fall back to the single image
-      try { const im = await loadImgRetry(s.def.bg); bg.single = im; bg.w = im.naturalWidth; bg.h = im.naturalHeight; bg.complete = true; st.status = 'ok'; st.done = 1; }
-      catch (e) { bg.failed = true; st.status = 'fail'; st.err = e.message; }
-      bg.loading = false; setBgUI(key); if (bg.failed) throw new Error(st.err); return;
-    }
-    bg.w = info.w; bg.h = info.h;
-    // low-res preview first (small file) so the map is never blank while tiles load
-    try { bg.low = await loadImgRetry(info.low, 3); st.status = 'low'; } catch (e) { st.err = e.message; }
-    setBgUI(key);
-    bgOrder.push(key);
-    const lowOnly = isMobileLike() && Q.get('hd') !== '1';
-    if (lowOnly && bg.low) { bg.complete = true; bg.loading = false; st.status = 'ok'; st.done = st.total; setBgUI(key); }
-    else {
-      const job = loadTiles(key, info, bg, st);
-      if (!bg.low) { await job; if (!bg.complete) { bg.failed = true; bg.loading = false; st.status = 'fail'; setBgUI(key); throw new Error(st.err || '地图加载失败'); } }
-      else job.catch(() => {});
-    }
-    while (bgOrder.length > 2) { const old = bgOrder.shift(); if (old !== R.scene && old !== key) { const o = SCN[old]; if (o.bg) { o.bg = null; o.bgPromise = null; } } else bgOrder.push(old); if (bgOrder.length <= 2) break; }
-  })();
-  try { await s.bgPromise; } finally { s.bgPromise = null; }
-}
-async function loadTiles(key, info, bg, st) {
-  const res = new Array(info.tiles.length); let idx = 0, fails = 0;
-  const worker = async () => { while (idx < info.tiles.length) { const i = idx++; const t = info.tiles[i]; try { const im = await loadImgRetry(t.f, 3); res[i] = { im, x: t.x, y: t.y, w: t.w, h: t.h }; } catch (e) { fails++; st.err = e.message; } st.done++; setBgUI(key); } };
-  await Promise.all([worker(), worker(), worker()]);
-  bg.loading = false;
-  if (!fails) { bg.tiles = res; bg.complete = true; bg.failedTiles = false; st.status = 'ok'; }
-  else { bg.tiles = res.filter(Boolean); bg.failedTiles = true; st.status = bg.low ? 'low' : 'fail'; if (!bg.low && bg.tiles.length) { bg.complete = false; } }
-  setBgUI(key);
-  if (fails) setTimeout(() => { if (bg.failedTiles && !bg.loading && SCN[key].bg === bg) retryTiles(key); }, 8000);
-}
-setInterval(() => { const key = R.scene; if (!key) return; const s = SCN[key]; if (s && s.bg && s.bg.failed && !s.bgPromise) { s.bg = null; bgState[key] = null; ensureBg(key).catch(() => {}); } }, 10000);
-function retryTiles(key) { const s = SCN[key]; loadManifest().then(man => { const info = man[s.def.bg]; if (info && s.bg) { s.bg.loading = true; loadTiles(key, info, s.bg, bgState[key] || (bgState[key] = { status: 'low', done: 0, total: info.tiles.length })); } }); }
-function drawBg(s) {
-  const bg = s.bg; if (!bg) return false;
-  if (!bg.tiled) { ctx.drawImage(bg, 0, 0, s.ww, s.wh); return true; }
-  const sx = s.ww / bg.w, sy = s.wh / bg.h;
-  if (bg.complete && bg.tiles.length) { for (const t of bg.tiles) ctx.drawImage(t.im, t.x * sx, t.y * sy, t.w * sx + 0.6, t.h * sy + 0.6); return true; }
-  if (bg.low) ctx.drawImage(bg.low, 0, 0, s.ww, s.wh);
-  if (bg.tiles.length) for (const t of bg.tiles) ctx.drawImage(t.im, t.x * sx, t.y * sy, t.w * sx + 0.6, t.h * sy + 0.6);
-  return !!(bg.low || bg.tiles.length);
-}
-const sample = (m, s, x, y) => { if (!m) return 0; const mx = Math.floor(x / s.k), my = Math.floor(y / s.k); if (mx < 0 || my < 0 || mx >= m.w || my >= m.h) return 0; return m.d[my * m.w + mx]; };
-const LOCK = 1; // arena lock radius = painted ring × LOCK (rings in the art are small vs. characters)
-function inArena(a, x, y, shrink, mul) { const s = sc(), m = mul || 1, sh = (shrink || 0) / s.k; return ((x / s.k - a.c[0]) / (a.r[0] * m - sh)) ** 2 + ((y / s.k - a.c[1]) / (a.r[1] * m - sh * 0.5)) ** 2 <= 1; }
-function walkable(s, x, y) { return !!sample(s.mask, s, x, y); }
-const FOOT = [[0, 0], [10, 0], [-10, 0], [0, 5], [0, -5], [7, 4], [-7, 4], [7, -4], [-7, -4]]; // v0.4.3: smaller foot box (was ±13×±7) so narrow stairs/paths/bridges don't snag
-const PFOOT = [[0, 0], [9, 0], [-9, 0], [0, 5], [0, -5]];
-function canStand(s, x, y, pts) { for (const [dx, dy] of pts) if (!walkable(s, x + dx, y + dy)) return false; return true; }
-function playerCan(s, x, y) { if (!canStand(s, x, y, FOOT)) return false; return true; }
-// v0.4.3 forgiving movement: sub-steps, then full move -> axis slide -> rotated slide along walls (diagonal input never sticks on corners/stair edges)
-function stepSlide(s, o, dx, dy) {
-  if (playerCan(s, o.x + dx, o.y + dy)) { o.x += dx; o.y += dy; return true; }
-  let mv = false; if (dx && playerCan(s, o.x + dx, o.y)) { o.x += dx; mv = true; } if (dy && playerCan(s, o.x, o.y + dy)) { o.y += dy; mv = true; }
-  if (mv) return true;
-  const l = Math.hypot(dx, dy); if (l < 1e-6) return false; const ux = dx / l, uy = dy / l;
-  for (const a of [0.4, -0.4, 0.8, -0.8, 1.2, -1.2, 1.5, -1.5]) { const c = Math.cos(a), sn = Math.sin(a), vx = (ux * c - uy * sn) * l, vy = (ux * sn + uy * c) * l; if (playerCan(s, o.x + vx, o.y + vy)) { o.x += vx; o.y += vy; return true; } }
-  return false;
-}
-function slideMove(s, o, dx, dy) { const len = Math.hypot(dx, dy); if (len < 1e-6) return false; const n = Math.max(1, Math.ceil(len / 2.5)), sx = dx / n, sy = dy / n; let moved = false; for (let i = 0; i < n; i++) { if (stepSlide(s, o, sx, sy)) moved = true; else break; } return moved; }
-function snap(s, o, pts) {
-  if (canStand(s, o.x, o.y, pts)) return o;
-  for (let r = 4; r < 400; r += 4) for (let a = 0; a < 6.283; a += 0.25) { const x = o.x + Math.cos(a) * r, y = o.y + Math.sin(a) * r * 0.8; if (canStand(s, x, y, pts)) { o.x = x; o.y = y; return o; } }
-  return o;
-}
-function pip(pt, poly) { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const [xi, yi] = poly[i], [xj, yj] = poly[j]; if (((yi > pt[1]) !== (yj > pt[1])) && (pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi) + xi)) c = !c; } return c; }
-
-/* ================= state ================= */
-let G = null; // persistent (saved)
-function newGame() {
-  return { v: 4, scene: 'home', x: null, y: null, hp: 100, food: 90, coins: 30, lv: 1, xp: 0,
-    inv: { onigiri: 3, potion: 2, seed_rice: 2, seed_carrot: 2, stone_g: 4, staff1: 1 }, equip: { weapon: 'staff1', armor: null },
-    pets: [], party: -1, stoneSel: 'stone_g',
-    q: { q1: 'none', q2: 'none', qj: 'none', qs: 'none', ql: 'none' }, bossDone: {}, unlocked: { home: true, grass: true }, visited: { home: true },
-    checkpoint: { scene: 'home', at: 'bed', name: '家里' }, day: 1, dayT: 0, plots: [null, null, null, null], gathered: {}, cooked: 0, chapter: false,
-    kills: {}, stats: { faint: 0, caught: 0, harvest: 0, kills: 0 }, tips: {} };
-}
-const SET = Object.assign({ sfx: true, bgm: true }, JSON.parse(localStorage.getItem(SET_KEY) || '{}'));
-const R = { started: false, scene: null, transitioning: false, cooldown: 0, ui: null, dlg: null, menu: null, catchG: null, time: 0, idleT: 0,
-  npcs: [], mons: [], gath: [], extras: [], penCrits: [], shots: [], aoes: [], fight: null, hurtT: 0, warnT: {}, flash: 0, shake: 0, combatT: 0, hitstop: 0 };
-const player = { x: 0, y: 0, face: 'front', flip: false, t: 0, moving: false, dirx: 0, diry: 1, atkT: 0, atkCd: 0, rollT: 0, rollCd: 0, inv: 0, kx: 0, ky: 0, hitList: null };
-const pet = { x: 0, y: 0, ph: 0, moving: false, flip: false, sleeping: false, wake: 0, cd: 1 };
-const cam = { x: 0, y: 0 };
-let particles = [], floaters = [], bubbleRects = [];
-const sc = () => SCN[R.scene];
-const AS = () => (sc() && sc().A) || 1;
-const has = (k, n) => (G.inv[k] || 0) >= (n || 1);
-function give(k, n) { G.inv[k] = (G.inv[k] || 0) + (n || 1); }
-function take(k, n) { G.inv[k] = Math.max(0, (G.inv[k] || 0) - (n || 1)); if (!G.inv[k]) delete G.inv[k]; }
-const maxHp = () => 100 + (G.lv - 1) * 12;
-const atkPow = () => (ITEMS[G.equip.weapon] ? ITEMS[G.equip.weapon].atk : 6) + (G.lv - 1) * 1.5;
-const defPow = () => G.equip.armor && ITEMS[G.equip.armor] ? ITEMS[G.equip.armor].def : 0;
-const xpNeed = lv => 30 + lv * lv * 14;
-function saveGame(silent) {
-  if (!G) return; G.scene = R.scene; G.x = player.x / sc().k; G.y = player.y / sc().k;
-  try { localStorage.setItem(SAVE_KEY, JSON.stringify(G)); if (!silent) toast('已存档 ✓', 1200); } catch (e) { toast('存档失败', 1500, true); }
-}
-function loadSave() { try { const g = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null'); if (g && g.v === 4) { const n = newGame(); const o = Object.assign(n, g); o.q = Object.assign(newGame().q, g.q); return o; } } catch (e) {} return null; }
-
-/* ================= input ================= */
-const keys = {}; const joy = { x: 0, y: 0 };
-const KEYMAP = { KeyW: 'u', ArrowUp: 'u', KeyS: 'd', ArrowDown: 'd', KeyA: 'l', ArrowLeft: 'l', KeyD: 'r', ArrowRight: 'r' };
-function clearKeys() { keys.u = keys.d = keys.l = keys.r = false; }
-const busyUI = () => !!(R.ui || R.menu || R.catchG || R.transitioning);
-addEventListener('keydown', e => {
-  if (KEYMAP[e.code]) { keys[KEYMAP[e.code]] = true; e.preventDefault(); }
-  if (e.repeat) return;
-  const c = e.code;
-  if (c === 'Tab') e.preventDefault();
-  if (!R.started) return;
-  if (R.catchG) { if (c === 'KeyE' || c === 'Space' || c === 'Enter' || c === 'KeyJ') { e.preventDefault(); catchTry(); } else if (c === 'Escape') catchEnd(false, true); else if (/^Digit[1-5]$/.test(c)) catchSelect(STONES[Number(c.slice(5)) - 1]); return; }
-  if (R.menu) { if (c === 'Escape') closeMenu(); else if (/^Digit[1-9]$/.test(c)) { const b = $('menuList').children[Number(c.slice(5)) - 1]; if (b && !b.disabled) b.click(); } return; }
-  if (R.ui === 'panel') { if (c === 'Escape' || ((c === 'Tab' || c === 'KeyI') && PANEL.kind === 'bag') || (c === 'KeyL' && PANEL.kind === 'quests')) closePanel(); return; }
-  if (R.ui === 'wmap') { if (c === 'Escape' || c === 'KeyM') toggleMap(false); return; }
+[... earlier output omitted: 276 lines, 22342 characters dropped from the start ...]
   if (R.ui === 'settings') { if (c === 'Escape' || c === 'KeyP') closeSettings(); return; }
   if (R.ui === 'chapter') { if (c === 'Escape' || c === 'Enter') closeChapter(); return; }
   if (R.ui === 'card') { if (c === 'Escape' || c === 'KeyE' || c === 'Space' || c === 'Enter') closeCard(); return; }
@@ -619,7 +344,7 @@ function gathVisible(g) { return G.gathered[g.id] !== G.day; }
 function candidates() {
   const out = [], s = sc(), A = AS(), px = player.x, py = player.y, dd = (o) => Math.hypot(o.x - px, (o.y - py) * 1.25);
   for (const m of R.mons) if (!m.dead && capturable(m)) { const d = dd(m); if (d < 140 * A) out.push({ d: d - 60, kind: 'capture', o: m, label: '捕捉 ' + m.d.n + '（扔捕捉石）' }); }
-  for (const g of R.gath) if (gathVisible(g)) { const d = dd(g); if (d < 85 * A) out.push({ d: d - 30, kind: 'gather', o: g, label: '拾取 ' + ITEMS[g.item].n }); }
+  for (const g of R.gath) if (gathVisible(g)) { const d = dd(g); if (d < 85 * A) out.push({ d: d - 30, kind: 'gather', o: g, label: '拾取 ' + ITEMS[g.item].n + (g.n > 1 ? '×' + g.n : '') }); }
   for (const n of R.npcs) { const d = dd(n); if (d < 115 * A) out.push({ d, kind: 'npc', o: n, label: '和' + n.name + '说话' }); }
   for (const e of R.extras) { if (e.kind === 'arena') continue; const d = dd(e); const r = e.kind === 'station' ? (e.r * s.k) : e.kind === 'plot' ? 70 : e.kind === 'portal' ? 130 * A : e.kind === 'door' ? 70 : 95;
     if (d < r) out.push({ d, kind: e.kind, o: e, label: e.kind === 'plot' ? plotLabel(e.i) : e.kind === 'portal' ? '启程石台 · 打开世界地图' : e.kind === 'door' ? e.label : e.name }); }
@@ -641,7 +366,7 @@ function interact() {
   if (c.kind === 'station') { if (o.id === 'cottage') return cottageMenu(); if (o.id === 'pen') return penMenu(); if (o.id === 'inn') return talk({ id: 'innkeeper', name: '旅店老板娘', x: o.x, y: o.y }); }
 }
 function burst(x, y, n, sp, col) { for (let i = 0; i < n; i++) { const a = i / n * 6.283; particles.push({ k: 'star', x, y, vx: Math.cos(a) * sp, vy: Math.sin(a) * sp - 40, life: 0, max: 0.7, r: 6, col }); } particles.push({ k: 'ring', x, y, life: 0, max: 0.45, r: 10 }); }
-function collect(g) { G.gathered[g.id] = G.day; give(g.item); sfx.pop(); burst(g.x, g.y - 20, 10, 140); floaters.push({ x: g.x, y: g.y - 50, text: '+1 ' + ITEMS[g.item].n, life: 0, max: 1.3 }); }
+function collect(g) { G.gathered[g.id] = G.day; give(g.item, g.n || 1); if (ITEMS[g.item].c === 'stone') stoneToast([[g.item, g.n || 1]]); sfx.pop(); burst(g.x, g.y - 20, 10, 140); floaters.push({ x: g.x, y: g.y - 50, text: '+' + (g.n || 1) + ' ' + ITEMS[g.item].n, life: 0, max: 1.3 }); }
 function reward(coins, items, text, x, y) {
   G.coins += coins; for (const [k, n] of items) give(k, n); sfx.reward(); setTimeout(() => sfx.coin(), 380);
   burst(x, y - 80, 16, 200); floaters.push({ x, y: y - 140, text: '+' + coins + ' 金币', life: 0, max: 2 });
@@ -670,9 +395,9 @@ function objective() {
 function talk(n) {
   const q = G.q; G.qc = G.qc || {}; const qc = G.qc;
   if (n.id === 'girl') {
-    if (q.q1 === 'none') return say(n.name, ['啊，是住在大树下的小冒险家！', '最近草原上的怪物变多了，蒲公英绒球、刺猬、还有会装成南瓜的稻草人……', '你能帮我打败 5 只怪物吗？再用捕捉石收服 1 只，带回家养！', '把怪物打到快没力气（25% 以下），走近按 E 扔捕捉石。绿宝石只能抓一阶的小家伙哦。'], null, n,
-      [{ t: '交给我吧！', fn: () => { q.q1 = 'active'; qc.q1k = 0; qc.q1c = 0; toast('接到委托：草原的麻烦', 2600); sfx.open(); saveGame(true); } }, { t: '我再准备一下', gray: true }]);
-    if (q.q1 === 'active') { if ((qc.q1k || 0) >= 5 && (qc.q1c || 0) >= 1) return say(n.name, ['哇，你真的做到了！草原安静多了。', '这些蓝宝捕捉石和药水送给你。去东边的风车小镇看看吧，村长爷爷在找能干的冒险家！'], () => { q.q1 = 'done'; G.unlocked.town = true; reward(30, [['stone_b', 2], ['potion', 2]], '委托完成！解锁「风车小镇」（按 M 旅行）', n.x, n.y); }, n);
+    if (q.q1 === 'none') return say(n.name, ['啊，是住在大树下的小冒险家！', '最近草原上的怪物变多了，蒲公英绒球、刺猬、还有会装成南瓜的稻草人……', '你能帮我打败 5 只怪物吗？再用捕捉石收服 1 只，带回家养！', '把怪物打到快没力气（25% 以下），走近按 E 扔捕捉石。绿宝石只能抓一阶的小家伙，二阶要蓝宝、三阶要紫宝哦。', '这几颗蓝宝石先送你，不够就多打怪、多逛逛草原，到处都有。'], null, n,
+      [{ t: '交给我吧！', fn: () => { q.q1 = 'active'; qc.q1k = 0; qc.q1c = 0; give('stone_b', 2); give('stone_g', 2); toast('接到委托：草原的麻烦　小花送你 蓝宝捕捉石×2、绿宝捕捉石×2', 3600); sfx.open(); saveGame(true); } }, { t: '我再准备一下', gray: true }]);
+    if (q.q1 === 'active') { if ((qc.q1k || 0) >= 5 && (qc.q1c || 0) >= 1) return say(n.name, ['哇，你真的做到了！草原安静多了。', '这些蓝宝捕捉石和药水送给你。去东边的风车小镇看看吧，村长爷爷在找能干的冒险家！'], () => { q.q1 = 'done'; G.unlocked.town = true; reward(30, [['stone_b', 3], ['stone_p', 1], ['potion', 2]], '委托完成！获得蓝宝×3、紫宝×1，解锁「风车小镇」（按 M 旅行）', n.x, n.y); }, n);
       return say(n.name, ['还差一点：击败 ' + Math.min(5, qc.q1k || 0) + '/5，捕捉 ' + Math.min(1, qc.q1c || 0) + '/1。', '山坡上的石圈里住着掘土鼹鼠王，很厉害，准备好再去哦。'], null, n); }
     return say(n.name, ['山顶那片石台上，大地鼹王在打呼噜……地都在抖。', '打不过就先去小镇买点药水和更好的手杖吧！'], null, n);
   }
@@ -746,7 +471,7 @@ function zoneW(stone, m) { const st = ITEMS[stone].tier, mt = monTier(m); if (st
 function catchStart(m) {
   if (m.d.role === 'big') return toast('大BOSS无法被捕捉！', 1500, true);
   if (!capturable(m)) return toast('先把它打到 25% 以下再捕捉', 1500, true);
-  const own = STONES.filter(k => has(k)); if (!own.length) return toast('没有捕捉石了！打怪掉落或找商人买', 1800, true);
+  const own = STONES.filter(k => has(k)); if (!own.length) return toast('没有捕捉石了！' + stoneHint(), 4200, true);
   const ok = own.filter(k => zoneW(k, m) > 0), sel = ok.includes(G.stoneSel) ? G.stoneSel : ok[0] || null;
   R.catchG = { m, stage: 'pick', sel, pos: 0, dir: 1, speed: 0.9 + 0.12 * monTier(m), lock: 0 }; clearKeys();
   $('catchTitle').textContent = '捕捉 ' + m.d.n + '（' + monTier(m) + ' 阶）'; renderCatch(); $('catch').classList.remove('hidden'); sfx.open();
@@ -756,7 +481,7 @@ function renderCatch() {
   STONES.forEach((k, i) => { const w = zoneW(k, m), n = G.inv[k] || 0; const b = el('button', 'st' + (g.sel === k ? ' sel' : '')); b.disabled = !n || !w || g.stage !== 'pick'; b.appendChild(iconCanvas(k, 44));
     b.appendChild(el('div', '', (i + 1) + '. ' + ITEMS[k].n.slice(0, 2) + ' ×' + n)); b.appendChild(el('small', '', !w ? '阶数不足' : '成功区 ' + Math.round(w * 100) + '%')); b.dataset.tip = tipOf(k); b.onclick = () => catchSelect(k); C.appendChild(b); });
   const aim = g.stage === 'aim'; $('cstage').classList.toggle('hidden', !aim);
-  $('catchSub').textContent = aim ? '指针进入绿色区域时按 E / 空格 / 点击「抓！」' : (g.sel ? '选择一颗捕捉石（1-5），然后扔出。每次扔出消耗 1 颗。' : '没有阶数足够的捕捉石……需要更高阶的宝石！');
+  $('catchSub').textContent = aim ? '指针进入绿色区域时按 E / 空格 / 点击「抓！」' : (g.sel ? '选择一颗捕捉石（1-5），然后扔出。每次扔出消耗 1 颗。' : '没有阶数足够的捕捉石：这只是 ' + monTier(m) + ' 阶，需要「' + ITEMS[stoneOf(monTier(m))].n + '」或更高阶。' + stoneHint());
   $('catchBtn').textContent = aim ? '抓！' : '扔出！'; $('catchBtn').disabled = !g.sel || !has(g.sel);
   if (aim) { const w = zoneW(g.sel, m); g.z = g.z || [rnd(0.12, 0.88 - w), 0]; g.z[1] = g.z[0] + w; $('czone').style.left = (g.z[0] * 100) + '%'; $('czone').style.width = (w * 100) + '%'; $('czone').style.background = ITEMS[g.sel].gem; $('ctries').textContent = '使用：' + ITEMS[g.sel].n + '（剩 ' + (G.inv[g.sel] || 0) + '）'; }
 }
@@ -815,6 +540,21 @@ function damageMon(m, dmg, crit, nx, ny, quiet) {
   if (m.hp <= 0) killMon(m);
   else if (capturable(m) && !m.capHint) { m.capHint = true; if (!G.tips.cap) { G.tips.cap = true; toast('「' + m.d.n + '」快没力气了！靠近按 E 扔捕捉石', 2800); } }
 }
+/* ===== v0.4.4 capture-stone supply ===== */
+const stoneOf = t => STONES[Math.max(0, Math.min(4, t - 1))];
+function stoneHint() { return '获得方式：打怪掉落（打什么阶的怪，掉对应阶的石头）、草原采集点（每天刷新）、小花的委托奖励' + (G && G.unlocked && G.unlocked.town ? '、风车小镇商人购买/合成。' : '；完成小花委托后解锁风车小镇商人。'); }
+function rollStoneDrops(m) {
+  const role = m.d.role, T = Math.min(5, m.d.tier), out = [];
+  if (role === 'big') { out.push(['stone_r', 1], ['stone_o', 1]); }
+  else if (role === 'mini') { out.push(['stone_p', 1]); if (Math.random() < 0.7) out.push(['stone_o', 1]); }
+  else {
+    if (T <= 1) { if (Math.random() < 0.35) out.push(['stone_g', 1]); }
+    else { if (Math.random() < 0.3) out.push([stoneOf(T - 1), 1]); if (Math.random() < 0.25) out.push([stoneOf(T), 1]); }
+    if (out.length) G.dry = 0; else if (++G.dry >= 3) { out.push([stoneOf(T), 1]); G.dry = 0; }
+  }
+  return out;
+}
+function stoneToast(items) { const st = items.filter(([k]) => ITEMS[k] && ITEMS[k].c === 'stone'); if (!st.length) return; toast('获得 ' + st.map(([k, n]) => ITEMS[k].n + '×' + n).join('、') + '（已放入背包）', 2600); sfx.pop(); }
 function killMon(m) {
   m.dead = true; m.hp = 0; m.respawnT = m.boss ? 1e9 : 40; G.stats.kills++; G.kills[m.id] = (G.kills[m.id] || 0) + 1; sfx.die();
   if (G.q.q1 === 'active' && m.d.reg === 'grass') { G.qc = G.qc || {}; G.qc.q1k = (G.qc.q1k || 0) + 1; }
@@ -822,10 +562,10 @@ function killMon(m) {
   const drops = []; const L = m.d.lv, role = m.d.role;
   if (Math.random() < (m.boss ? 1 : 0.7)) drops.push([m.d.drop, m.d.role === 'big' ? 3 : m.boss ? 2 : 1]);
   const chance = (k, p) => { if (Math.random() < p) drops.push([k, 1]); };
-  if (role === 'big') { drops.push(['stone_r', 1], ['stone_o', 1], ['bigpotion', 1]); }
-  else if (role === 'mini') { drops.push(['stone_p', 1]); chance('stone_o', 0.5); drops.push(['potion', 1]); }
-  else { chance('stone_g', L >= 3 ? 0.1 : 0.16); chance('stone_b', L >= 3 ? 0.12 : role === 'swarm' ? 0.03 : 0.07); if (L >= 3) chance('stone_p', 0.04); chance('potion', 0.04); }
+  const sd = rollStoneDrops(m); for (const d of sd) drops.push(d);
+  if (role === 'big') drops.push(['bigpotion', 1]); else if (role === 'mini') drops.push(['potion', 1]); else chance('potion', 0.04);
   for (const [k, n] of drops) give(k, n);
+  stoneToast(sd);
   G.coins += m.d.coins; gainXp(m.d.xp);
   floaters.push({ x: m.x, y: m.y - m.d.h * AS() - 20, text: '+' + m.d.xp + ' 经验  +' + m.d.coins + ' 金币', life: 0, max: 1.6, col: '#bfe8ff' });
   if (drops.length) floaters.push({ x: m.x, y: m.y - m.d.h * AS() + 6, text: drops.map(([k, n]) => ITEMS[k].n + (n > 1 ? '×' + n : '')).join(' '), life: 0, max: 1.9 });
@@ -1001,6 +741,7 @@ function update(dt) {
 }
 let quickKey = '';
 function updateQuick() {
+  if (!has(G.stoneSel)) { const o = STONES.filter(k => has(k)); if (o.length) G.stoneSel = o[0]; }
   const pot = has('potion') ? 'potion' : has('bigpotion') ? 'bigpotion' : 'potion', food = has('onigiri') ? 'onigiri' : has('carrot') ? 'carrot' : has('tea') ? 'tea' : 'onigiri', st = G.stoneSel && ITEMS[G.stoneSel] ? G.stoneSel : 'stone_g';
   const key = food + pot + st; const slots = [[1, food], [2, pot], [3, st]];
   for (const [i, k] of slots) { const b = $('qs' + i), n = G.inv[k] || 0; b.querySelector('b').textContent = n; b.classList.toggle('empty', !n); b.dataset.tip = tipOf(k);
