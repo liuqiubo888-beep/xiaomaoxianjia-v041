@@ -128,10 +128,11 @@ async function loadAll() {
   const fg = await getJSON('assets/fg.json');
   const meta = await getJSON('assets/v04/mon/meta.json');
   const later = {}; // monsters of regions other than the first one load after boot (smaller first download)
-  for (const [id, files] of Object.entries(meta)) { MIMG[id] = []; const reg = id.split('_')[0]; MONAT[id] = files.map(f => 'mon_' + f.replace(/\.\w+$/, ''));
+  const USED = new Set(Object.values(window.SCENE_DEFS).map(d => d.region).filter(Boolean));
+  for (const [id, files] of Object.entries(meta)) { MIMG[id] = []; const reg = id.split('_')[0]; MONAT[id] = files.map(f => 'mon_' + f.replace(/\.\w+$/, '')); if (!USED.has(reg)) continue;
     const sJob = () => Promise.all(files.map((f, i) => loadImg('assets/v04/mon/' + f).then(im => MIMG[id][i] = im)));
-    const job = () => Promise.all([sJob()].concat(ANIM_ON ? MONAT[id].map(loadAt) : []));
-    if (reg === 'grass' && ANIM_ON) { jobs.push(Promise.all(MONAT[id].map(loadAt))); (later[reg] = later[reg] || []).push(sJob); } // static art only needed for UI icons once atlases work
+    const job = ANIM_ON ? () => Promise.all(MONAT[id].map(loadAt)).then(() => { if (!MONAT[id].every(n => AT[n])) return sJob(); }) : sJob;
+    if (reg === 'grass' && ANIM_ON) { jobs.push(job()); } // static art only needed for UI icons once atlases work
     else if (reg === 'grass') jobs.push(job()); else (later[reg] = later[reg] || []).push(job); }
   LATER_MONS = later;
   for (const [k, f] of Object.entries(STONE_IMG)) jobs.push(loadImg('assets/v04/stones/' + f + '.png').then(im => IM[k] = im).catch(() => {}));
@@ -147,10 +148,11 @@ async function loadAll() {
     await Promise.all(fb.map(async k => { IM[k] = await loadImg(IMG_FILES[k]); })); if (!AT.player) ANIM_ON = false; }
   await ensureBg('home');
   BOOT.on = false;
-  for (const [reg, list] of Object.entries(LATER_MONS)) MONP[reg] = (async () => { for (let a = 0; a < 4; a++) { try { await Promise.all(list.map(f => f())); return; } catch (e) { await sleep(3000); } } })();
 }
 let LATER_MONS = {}; const MONP = {};
-const monsReady = (reg) => MONP[reg] || Promise.resolve();
+function startMons(reg) { if (MONP[reg]) return MONP[reg]; const list = LATER_MONS[reg]; if (!list) return Promise.resolve(); return MONP[reg] = (async () => { for (let a = 0; a < 4; a++) { try { await Promise.all(list.map(f => f())); return; } catch (e) { await sleep(3000); } } })(); }
+const monsReady = (reg) => reg ? startMons(reg) : Promise.resolve();
+let PREF = null; setInterval(() => { if (!R.started || PREF || !G) return; const reg = Object.keys(LATER_MONS).find(r => !MONP[r] && G.unlocked[r]); if (reg) PREF = startMons(reg).finally(() => { PREF = null; }); }, 12000);
 // backgrounds are big: load lazily, keep at most 2 decoded
 const bgOrder = [];
 let TILEMAN = null;
@@ -164,13 +166,13 @@ function setBgUI(key) {
   if (st.status === 'ok') { el.classList.add('hidden'); return; }
   el.classList.remove('hidden');
   if (st.status === 'fail') el.innerHTML = '地图背景加载失败 <button id="bgRetry">点此重试</button>';
-  else el.textContent = '地图加载中… ' + (st.total ? Math.floor(st.done / st.total * 100) : 0) + '%';
+  else el.textContent = '地图加载中… ' + (st.total ? Math.floor((st.ok || 0) / st.total * 100) : 0) + '%' + (st.done > (st.ok || 0) ? '（' + (st.done - (st.ok || 0)) + ' 块失败，稍后自动重试）' : '');
   const b = document.getElementById('bgRetry'); if (b) b.onclick = () => { bgState[key] = null; s_reset(key); ensureBg(key).catch(() => {}); };
 }
 function s_reset(key) { const s = SCN[key]; if (s && s.bg && s.bg.failed) s.bg = null; }
 async function ensureBg(key) {
   const s = SCN[key];
-  if (s.bg && !s.bg.failed && (s.bg.complete || s.bg.loading)) { bgOrder.splice(bgOrder.indexOf(key), 1); bgOrder.push(key); if (s.bg.failedTiles && !s.bg.loading) retryTiles(key); return; }
+  if (s.bg && !s.bg.failed && (s.bg.complete || s.bg.loading)) { { const bi = bgOrder.indexOf(key); if (bi >= 0) bgOrder.splice(bi, 1); bgOrder.push(key); } if (s.bg.failedTiles && !s.bg.loading) retryTiles(key); return; }
   if (s.bgPromise) return s.bgPromise;
   s.bgPromise = (async () => {
     const man = await loadManifest(); const info = man[s.def.bg];
@@ -187,21 +189,21 @@ async function ensureBg(key) {
     // low-res preview first (small file) so the map is never blank while tiles load
     try { bg.low = await loadImgRetry(info.low, 3); st.status = 'low'; } catch (e) { st.err = e.message; }
     setBgUI(key);
-    bgOrder.push(key);
+    if (!bgOrder.includes(key)) bgOrder.push(key);
     const lowOnly = isMobileLike() && Q.get('hd') !== '1';
-    if (lowOnly && bg.low) { bg.complete = true; bg.loading = false; st.status = 'ok'; st.done = st.total; setBgUI(key); }
+    if (lowOnly && bg.low) { bg.complete = true; bg.loading = false; st.status = 'ok'; st.done = st.ok = st.total; setBgUI(key); }
     else {
       const job = loadTiles(key, info, bg, st);
       if (!bg.low) { await job; if (!bg.complete) { bg.failed = true; bg.loading = false; st.status = 'fail'; setBgUI(key); throw new Error(st.err || '地图加载失败'); } }
       else job.catch(() => {});
     }
-    while (bgOrder.length > 2) { const old = bgOrder.shift(); if (old !== R.scene && old !== key) { const o = SCN[old]; if (o.bg) { o.bg = null; o.bgPromise = null; } } else bgOrder.push(old); if (bgOrder.length <= 2) break; }
+    for (let gi = 0; bgOrder.length > 2 && gi < 8; gi++) { const old = bgOrder.shift(); if (old !== R.scene && old !== key) { const o = SCN[old]; if (o.bg) { o.bg = null; o.bgPromise = null; } } else bgOrder.push(old); if (bgOrder.length <= 2) break; }
   })();
   try { await s.bgPromise; } finally { s.bgPromise = null; }
 }
 async function loadTiles(key, info, bg, st) {
   const res = new Array(info.tiles.length); let idx = 0, fails = 0;
-  const worker = async () => { while (idx < info.tiles.length) { const i = idx++; const t = info.tiles[i]; try { const im = await loadImgRetry(t.f, 3); res[i] = { im, x: t.x, y: t.y, w: t.w, h: t.h }; } catch (e) { fails++; st.err = e.message; } st.done++; setBgUI(key); } };
+  const worker = async () => { while (idx < info.tiles.length) { const i = idx++; const t = info.tiles[i]; try { const im = await loadImgRetry(t.f, 3); res[i] = { im, x: t.x, y: t.y, w: t.w, h: t.h }; st.ok = (st.ok || 0) + 1; } catch (e) { fails++; st.err = e.message; } st.done++; setBgUI(key); } };
   await Promise.all([worker(), worker(), worker()]);
   bg.loading = false;
   if (!fails) { bg.tiles = res; bg.complete = true; bg.failedTiles = false; st.status = 'ok'; }
@@ -234,9 +236,12 @@ function stepSlide(s, o, dx, dy) {
   let mv = false; if (dx && playerCan(s, o.x + dx, o.y)) { o.x += dx; mv = true; } if (dy && playerCan(s, o.x, o.y + dy)) { o.y += dy; mv = true; }
   if (mv) return true;
   const l = Math.hypot(dx, dy); if (l < 1e-6) return false; const ux = dx / l, uy = dy / l;
-  for (const a of [0.4, -0.4, 0.8, -0.8, 1.2, -1.2, 1.5, -1.5]) { const c = Math.cos(a), sn = Math.sin(a), vx = (ux * c - uy * sn) * l, vy = (ux * sn + uy * c) * l; if (playerCan(s, o.x + vx, o.y + vy)) { o.x += vx; o.y += vy; return true; } }
+  if (dx && playerCan(s, o.x + Math.sign(dx) * l, o.y)) { o.x += Math.sign(dx) * l; return true; } if (dy && playerCan(s, o.x, o.y + Math.sign(dy) * l)) { o.y += Math.sign(dy) * l; return true; }
+  if (rotSlide(s, o, ux, uy, l)) return true;
+  if (dx && dy) { const sx = Math.sign(dx), sy = Math.sign(dy); if (Math.abs(dy) >= Math.abs(dx) ? (rotSlide(s, o, 0, sy, l) || rotSlide(s, o, sx, 0, l)) : (rotSlide(s, o, sx, 0, l) || rotSlide(s, o, 0, sy, l))) return true; }
   return false;
 }
+function rotSlide(s, o, ux, uy, l) { for (const a of [0.4, -0.4, 0.8, -0.8, 1.2, -1.2, 1.5, -1.5]) { const c = Math.cos(a), sn = Math.sin(a), vx = (ux * c - uy * sn) * l, vy = (ux * sn + uy * c) * l; if (playerCan(s, o.x + vx, o.y + vy)) { o.x += vx; o.y += vy; return true; } } return false; }
 function slideMove(s, o, dx, dy) { const len = Math.hypot(dx, dy); if (len < 1e-6) return false; const n = Math.max(1, Math.ceil(len / 2.5)), sx = dx / n, sy = dy / n; let moved = false; for (let i = 0; i < n; i++) { if (stepSlide(s, o, sx, sy)) moved = true; else break; } return moved; }
 function snap(s, o, pts) {
   if (canStand(s, o.x, o.y, pts)) return o;
@@ -249,13 +254,13 @@ function pip(pt, poly) { let c = false; for (let i = 0, j = poly.length - 1; i <
 let G = null; // persistent (saved)
 function newGame() {
   return { v: 4, scene: 'home', x: null, y: null, hp: 100, food: 90, coins: 30, lv: 1, xp: 0,
-    inv: { onigiri: 3, potion: 2, seed_rice: 2, seed_carrot: 2, stone_g: 5, stone_b: 3, stone_p: 1, staff1: 1 }, equip: { weapon: 'staff1', armor: null },
+    inv: { onigiri: 3, potion: 2, seed_rice: 2, seed_carrot: 2, stone_g: 5, stone_b: 3, stone_p: 1, staff1: 1 }, equip: { weapon: 'staff1', armor: null, ring: null }, enh: {}, regKills: {},
     pets: [], party: -1, stoneSel: 'stone_g', sv: 2, dry: 0, /*stonefix*/
     q: { q1: 'none', q2: 'none', qj: 'none', qs: 'none', ql: 'none' }, bossDone: {}, unlocked: { home: true, grass: true }, visited: { home: true },
     checkpoint: { scene: 'home', at: 'bed', name: '家里' }, day: 1, dayT: 0, plots: [null, null, null, null], gathered: {}, cooked: 0, chapter: false,
     kills: {}, stats: { faint: 0, caught: 0, harvest: 0, kills: 0 }, tips: {} };
 }
-const SET = Object.assign({ sfx: true, bgm: true }, JSON.parse(localStorage.getItem(SET_KEY) || '{}'));
+const SET = Object.assign({ sfx: true, bgm: true }, (() => { try { const v = JSON.parse(localStorage.getItem(SET_KEY) || '{}'); return v && typeof v === 'object' ? v : {}; } catch (e) { return {}; } })());
 const R = { started: false, scene: null, transitioning: false, cooldown: 0, ui: null, dlg: null, menu: null, catchG: null, time: 0, idleT: 0,
   npcs: [], mons: [], gath: [], extras: [], penCrits: [], shots: [], pebbles: [], aoes: [], fight: null, hurtT: 0, warnT: {}, flash: 0, shake: 0, combatT: 0, hitstop: 0 };
 const player = { x: 0, y: 0, face: 'front', flip: false, t: 0, moving: false, dirx: 0, diry: 1, atkT: 0, atkCd: 0, rollT: 0, rollCd: 0, inv: 0, kx: 0, ky: 0, hitList: null, throwT: 0, thrown: true, target: null };
@@ -267,15 +272,15 @@ const AS = () => (sc() && sc().A) || 1;
 const has = (k, n) => (G.inv[k] || 0) >= (n || 1);
 function give(k, n) { G.inv[k] = (G.inv[k] || 0) + (n || 1); }
 function take(k, n) { G.inv[k] = Math.max(0, (G.inv[k] || 0) - (n || 1)); if (!G.inv[k]) delete G.inv[k]; }
-const maxHp = () => 100 + (G.lv - 1) * 12;
-const atkPow = () => (ITEMS[G.equip.weapon] ? ITEMS[G.equip.weapon].atk : 6) + (G.lv - 1) * 1.5;
-const defPow = () => G.equip.armor && ITEMS[G.equip.armor] ? ITEMS[G.equip.armor].def : 0;
+const maxHp = () => 100 + (G.lv - 1) * 12 + eqSum('hp');
+const atkPow = () => (ITEMS[G.equip.weapon] ? 0 : 6) + eqSum('atk') + (G.lv - 1) * 1.5;
+const defPow = () => eqSum('def');
 const xpNeed = lv => 30 + lv * lv * 14;
 function saveGame(silent) {
   if (!G) return; G.scene = R.scene; G.x = player.x / sc().k; G.y = player.y / sc().k;
   try { localStorage.setItem(SAVE_KEY, JSON.stringify(G)); if (!silent) toast('已存档 ✓', 1200); } catch (e) { toast('存档失败', 1500, true); }
 }
-function loadSave() { try { const g = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null'); if (g && g.v === 4) { const n = newGame(); const o = Object.assign(n, g); o.q = Object.assign(newGame().q, g.q); if (!(g.sv >= 2)) { o.sv = 2; o.dry = 0; o.inv = o.inv || {}; let got = []; for (const [k, m] of [['stone_g', 3], ['stone_b', 3], ['stone_p', 1]]) { const d = m - (o.inv[k] || 0); if (d > 0) { o.inv[k] = m; got.push(ITEMS[k].n + '×' + d); } } if (got.length) setTimeout(() => toast('补发捕捉石：' + got.join('、'), 3600), 2200); } return o; } } catch (e) {} return null; }
+function loadSave() { try { const g = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null'); if (g && g.v === 4) { const n = newGame(); const o = Object.assign(n, g); o.q = Object.assign(newGame().q, g.q && typeof g.q === 'object' ? g.q : {}); sanitizeSave(o); if (!(g.sv >= 2)) { o.sv = 2; o.dry = 0; o.inv = o.inv || {}; let got = []; for (const [k, m] of [['stone_g', 3], ['stone_b', 3], ['stone_p', 1]]) { const d = m - (o.inv[k] || 0); if (d > 0) { o.inv[k] = m; got.push(ITEMS[k].n + '×' + d); } } if (got.length) setTimeout(() => toast('补发捕捉石：' + got.join('、'), 3600), 2200); } return o; } } catch (e) {} return null; }
 
 /* ================= input ================= */
 const keys = {}; const joy = { x: 0, y: 0 };
@@ -290,6 +295,7 @@ addEventListener('keydown', e => {
   if (!R.started) return;
   if (R.catchG) { if (c === 'KeyE' || c === 'Space' || c === 'Enter' || c === 'KeyJ') { e.preventDefault(); catchTry(); } else if (c === 'Escape') catchEnd(false, true); else if (/^Digit[1-5]$/.test(c)) catchSelect(STONES[Number(c.slice(5)) - 1]); return; }
   if (R.menu) { if (c === 'Escape') closeMenu(); else if (/^Digit[1-9]$/.test(c)) { const b = $('menuList').children[Number(c.slice(5)) - 1]; if (b && !b.disabled) b.click(); } return; }
+  if (R.ui === 'shop') { if (c === 'Escape') { if (SH.cf) shCfClose(); else closeShop(); } return; }
   if (R.ui === 'panel') { if (c === 'Escape' || ((c === 'Tab' || c === 'KeyI') && PANEL.kind === 'bag') || (c === 'KeyL' && PANEL.kind === 'quests')) closePanel(); return; }
   if (R.ui === 'wmap') { if (c === 'Escape' || c === 'KeyM') toggleMap(false); return; }
   if (R.ui === 'settings') { if (c === 'Escape' || c === 'KeyP') closeSettings(); return; }
@@ -345,8 +351,8 @@ on('toTitle', 'click', () => { if (R.started) saveGame(true); location.search = 
 on('catchBtn', 'pointerdown', e => { e.preventDefault(); catchTry(); });
 on('catchCancel', 'click', () => catchEnd(false, true));
 on('chapClose', 'click', () => closeChapter());
-on('optSfx', 'change', e => { SET.sfx = e.target.checked; localStorage.setItem(SET_KEY, JSON.stringify(SET)); });
-on('optBgm', 'change', e => { SET.bgm = e.target.checked; localStorage.setItem(SET_KEY, JSON.stringify(SET)); });
+on('optSfx', 'change', e => { SET.sfx = e.target.checked; try { localStorage.setItem(SET_KEY, JSON.stringify(SET)); } catch (er) {} });
+on('optBgm', 'change', e => { SET.bgm = e.target.checked; try { localStorage.setItem(SET_KEY, JSON.stringify(SET)); } catch (er) {} });
 for (const id of ['card', 'menu', 'panel', 'wmap', 'settings']) on(id, 'pointerdown', e => { if (e.target.id === id) { if (id === 'card') closeCard(); else if (id === 'menu') closeMenu(); else if (id === 'panel') closePanel(); else if (id === 'wmap') toggleMap(false); else closeSettings(); } });
 canvas.addEventListener('pointerdown', e => {
   if (!R.started || R.ui || R.menu || R.catchG) return;
@@ -420,15 +426,16 @@ function stoneShape(c, x, y, s, gem) {
 function drawIcon(c, key, x, y, s) {
   if (key === 'coin') return c.drawImage(IM.icons, 14 * 96, 0, 96, 96, x - s / 2, y - s / 2, s, s);
   const it = ITEMS[key]; if (!it) return;
+  if (it.ic && atlasDraw(c, it.ic, x, y, s)) return;
   if (it.c === 'stone') { const im = IM[key]; if (im) { const k = s / Math.max(im.width, im.height); c.drawImage(im, x - im.width * k / 2, y - im.height * k / 2, im.width * k, im.height * k); } else stoneShape(c, x, y, s, it.gem); return; }
   if (it.i !== undefined) return c.drawImage(IM.icons, it.i * 96, 0, 96, 96, x - s / 2, y - s / 2, s, s);
   c.save(); c.fillStyle = it.bg || '#fff0c8'; c.strokeStyle = OUT; c.lineWidth = Math.max(2, s / 18); c.beginPath(); c.arc(x, y, s * 0.4, 0, 7); c.fill(); c.stroke();
   c.font = Math.round(s * 0.5) + 'px "Apple Color Emoji","Segoe UI Emoji","Noto Color Emoji",sans-serif'; c.textAlign = 'center'; c.textBaseline = 'middle'; c.fillText(it.e || '?', x, y + s * 0.03); c.restore();
 }
 function iconCanvas(key, s) { const cv = document.createElement('canvas'); cv.width = cv.height = s * 2; drawIcon(cv.getContext('2d'), key, s, s, s * 2); return cv; }
-function monCanvas(id, s) { const cv = document.createElement('canvas'); cv.width = cv.height = s * 2; const im = MIMG[id] && MIMG[id][0]; if (im) { const g = cv.getContext('2d'), k = s * 2 / Math.max(im.width, im.height); g.drawImage(im, (s * 2 - im.width * k) / 2, (s * 2 - im.height * k) / 2, im.width * k, im.height * k); } return cv; }
+function monCanvas(id, s) { const cv = document.createElement('canvas'); cv.width = cv.height = s * 2; const im = MIMG[id] && MIMG[id][0]; const at = !im && MONAT[id] && AT[MONAT[id][0]]; if (at) { const g = cv.getContext('2d'), k = s * 2 / Math.max(+at.cw, +at.ch); g.drawImage(at.img, 0, 0, +at.cw, +at.ch, (s * 2 - at.cw * k) / 2, (s * 2 - at.ch * k) / 2, at.cw * k, at.ch * k); } else if (!im && !MONP[MON[id] && MON[id].reg]) startMons(MON[id] && MON[id].reg); if (im) { const g = cv.getContext('2d'), k = s * 2 / Math.max(im.width, im.height); g.drawImage(im, (s * 2 - im.width * k) / 2, (s * 2 - im.height * k) / 2, im.width * k, im.height * k); } return cv; }
 function roundRect(c, x, y, w, h, r) { c.beginPath(); c.moveTo(x + r, y); c.arcTo(x + w, y, x + w, y + h, r); c.arcTo(x + w, y + h, x, y + h, r); c.arcTo(x, y + h, x, y, r); c.arcTo(x, y, x + w, y, r); c.closePath(); }
-const tipOf = k => { const it = ITEMS[k]; return '<b>' + it.n + '</b><br>' + it.d + (it.sell ? '<br>出售 ' + it.sell + ' 金币' : ''); };
+const tipOf = k => { const it = ITEMS[k]; return '<b>' + it.n + '</b><br/>' + it.d + (it.sell ? '<br/>出售 ' + it.sell + ' 金币' : ''); };
 const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html !== undefined) e.innerHTML = html; return e; };
 
 /* ================= UI helpers ================= */
@@ -447,7 +454,7 @@ function openMenu(title, sub, opts) {
 function closeMenu() { R.menu = null; $('menu').classList.add('hidden'); }
 /* ---- tabbed panel: bag / quests / shop ---- */
 const PANEL = { kind: null, tab: null, sel: null, npc: null };
-function openPanel(kind, tab, npc) { if (R.ui && R.ui !== 'panel') return; closeDlg(); R.ui = 'panel'; PANEL.kind = kind; PANEL.tab = tab || (kind === 'bag' ? (PANEL.lastBag || 'use') : kind === 'shop' ? 'buy' : 'main'); PANEL.sel = null; PANEL.npc = npc || null; renderPanel(); $('panel').classList.remove('hidden'); sfx.open(); clearKeys(); }
+function openPanel(kind, tab, npc) { if (kind === 'shop') return openShop(npc && SHOPS[npc.id] ? npc.id : 'merchant', tab); if (R.ui && R.ui !== 'panel') return; closeDlg(); R.ui = 'panel'; PANEL.kind = kind; PANEL.tab = tab || (kind === 'bag' ? (PANEL.lastBag || 'use') : kind === 'shop' ? 'buy' : 'main'); PANEL.sel = null; PANEL.npc = npc || null; try { renderPanel(); } catch (e) { console.error(e); R.ui = null; toast('界面出错，已自动关闭（' + e.message + '）', 2400, true); return; } $('panel').classList.remove('hidden'); if (kind === 'bag') loadShopArt(); sfx.open(); clearKeys(); }
 function closePanel() { if (R.ui !== 'panel') return; R.ui = null; $('panel').classList.add('hidden'); $('tip').classList.add('hidden'); }
 function tabs(list) { const T = $('pTabs'); T.innerHTML = ''; for (const [k, n] of list) { const b = el('button', 'tab' + (PANEL.tab === k ? ' on' : ''), n); b.onclick = () => { PANEL.tab = k; PANEL.sel = null; if (PANEL.kind === 'bag') PANEL.lastBag = k; renderPanel(); }; T.appendChild(b); } }
 function renderPanel() {
@@ -459,8 +466,8 @@ function renderPanel() {
 function renderItems(B) {
   const grid = el('div', 'grid'), list = Object.keys(G.inv).filter(k => G.inv[k] > 0 && ITEMS[k] && ITEMS[k].c === PANEL.tab);
   if (PANEL.tab === 'stone') list.sort((a, b) => ITEMS[a].tier - ITEMS[b].tier);
-  for (const k of list) { const d = el('div', 'slot' + (PANEL.sel === k ? ' sel' : '') + ((G.equip.weapon === k || G.equip.armor === k || G.stoneSel === k) ? ' on' : '')); d.dataset.tip = tipOf(k); d.appendChild(iconCanvas(k, 50));
-    d.appendChild(el('b', '', G.inv[k])); if (G.equip.weapon === k || G.equip.armor === k) d.appendChild(el('span', 'eq', '已装备')); if (G.stoneSel === k) d.appendChild(el('span', 'eq', '快捷'));
+  for (const k of list) { const d = el('div', 'slot' + (PANEL.sel === k ? ' sel' : '') + ((isEq(k) || G.stoneSel === k) ? ' on' : '')); d.dataset.tip = tipOf(k); d.appendChild(iconCanvas(k, 50));
+    d.appendChild(el('b', '', G.inv[k])); if (isEq(k)) d.appendChild(el('span', 'eq', '已装备')); if (G.stoneSel === k) d.appendChild(el('span', 'eq', '快捷'));
     d.onclick = () => { PANEL.sel = k; renderPanel(); }; grid.appendChild(d); }
   if (!list.length) grid.innerHTML = '<div style="font-size:14px">这一栏空空的</div>';
   B.appendChild(grid); const info = el('div', 'info'); B.appendChild(info);
@@ -469,7 +476,8 @@ function renderItems(B) {
   const row = el('div', 'row2'); info.appendChild(row);
   const btn = (t, f, dis) => { const b = el('button', 'btn sm', t); b.disabled = !!dis; b.onclick = () => { f(); renderPanel(); }; row.appendChild(b); };
   if (it.c === 'use') btn('使用', () => useItem(k), (!it.hp || G.hp >= maxHp()) && !it.eat);
-  if (it.slot === 'weapon' || it.slot === 'armor') btn(G.equip[it.slot] === k ? '卸下' : '装备', () => { G.equip[it.slot] = G.equip[it.slot] === k ? (it.slot === 'weapon' ? 'staff1' : null) : k; sfx.open(); });
+  if (it.slot === 'weapon' || it.slot === 'armor' || it.slot === 'ring') btn(isEq(k) ? '卸下' : '装备', () => { fixSave(); if (isEq(k)) unequip(it.slot); else equipItem(k); });
+  if (it.c === 'equip' && it.slot !== 'acc') info.appendChild(el('div', 'd', statLine(k)));
   if (it.c === 'stone') btn(G.stoneSel === k ? '已是快捷捕捉石' : '设为快捷捕捉石（3）', () => { G.stoneSel = k; }, G.stoneSel === k);
 }
 function renderPets(B) {
@@ -478,16 +486,16 @@ function renderPets(B) {
   moss.querySelector('canvas').getContext('2d').drawImage(IM.petSit, 14, 14, 100, 100 * IM.petSit.height / IM.petSit.width); moss.onclick = () => { G.party = -1; R.compImg = null; renderPanel(); }; wrap.appendChild(moss);
   G.pets.forEach((p, i) => { const m = MON[p.id]; const d = el('div', 'pet' + (G.party === i ? ' on' : '')); d.appendChild(monCanvas(p.id, 64)); d.lastChild.style.height = '64px';
     d.appendChild(el('div', '', '<b>' + m.n + '</b>')); d.appendChild(el('small', '', '阶 ' + Math.min(5, m.tier) + ' · 助战伤害 ' + petDmg(m) + (G.party === i ? ' · 跟随中' : '')));
-    d.dataset.tip = '<b>' + m.n + '</b><br>点击设为跟随伙伴。伙伴会自动攻击附近的怪物。回家园可在宠物小窝看到所有伙伴。'; d.onclick = () => { G.party = i; renderPanel(); toast(m.n + ' 成为你的跟随伙伴！', 1600); }; wrap.appendChild(d); });
+    d.dataset.tip = '<b>' + m.n + '</b><br/>点击设为跟随伙伴。伙伴会自动攻击附近的怪物。回家园可在宠物小窝看到所有伙伴。'; d.onclick = () => { G.party = i; renderPanel(); toast(m.n + ' 成为你的跟随伙伴！', 1600); }; wrap.appendChild(d); });
   B.appendChild(el('div', 'info', '已捕捉 ' + G.pets.length + ' 只。点选一只作为跟随伙伴（同一时间 1 只）。')); B.insertBefore(wrap, B.firstChild);
 }
 const petDmg = m => 3 + Math.min(5, m.tier) * 2 + (m.role === 'mini' ? 6 : 0);
 function renderChar(B) {
   const n = G.lv, need = xpNeed(n);
-  const st = el('div', 'stat', '<b>小冒险家 Lv' + n + '</b>　经验 ' + Math.floor(G.xp) + ' / ' + need + '<br>生命 ' + Math.ceil(G.hp) + ' / ' + maxHp() + '　饱腹 ' + Math.ceil(G.food) + '<br>攻击 ' + atkPow().toFixed(0) + '　防御 ' + defPow() + '　金币 ' + G.coins + '<br>击败怪物 ' + G.stats.kills + '　捕捉 ' + G.stats.caught + '　晕倒 ' + G.stats.faint);
+  const st = el('div', 'stat', '<b>小冒险家 Lv' + n + '</b>　经验 ' + Math.floor(G.xp) + ' / ' + need + '<br/>生命 ' + Math.ceil(G.hp) + ' / ' + maxHp() + '　饱腹 ' + Math.ceil(G.food) + '<br/>攻击 ' + atkPow().toFixed(0) + '　防御 ' + defPow() + '　暴击 ' + Math.round(critC() * 100) + '%　移速 ' + Math.round(spdMul() * 100) + '%　金币 ' + G.coins + '<br/>击败怪物 ' + G.stats.kills + '　捕捉 ' + G.stats.caught + '　晕倒 ' + G.stats.faint);
   B.appendChild(st); const eq = el('div', 'eqs'); B.appendChild(eq);
-  for (const [slot, name] of [['weapon', '武器'], ['armor', '护甲']]) {
-    const box = el('div', 'info', '<b>' + name + '：' + (G.equip[slot] ? ITEMS[G.equip[slot]].n : '无') + '</b>'); const row = el('div', 'row2'); box.appendChild(row);
+  fixSave(); for (const [slot, name] of [['weapon', '武器'], ['armor', '服装'], ['ring', '戒指']]) {
+    const box = el('div', 'info', '<b>' + name + '：' + (G.equip[slot] ? enhName(G.equip[slot]) + '</b>　<small>' + statLine(G.equip[slot]) + '</small>' : '无</b>')); const row = el('div', 'row2'); box.appendChild(row);
     for (const k of Object.keys(G.inv)) if (ITEMS[k] && ITEMS[k].slot === slot) { const b = el('button', 'btn sm' + (G.equip[slot] === k ? '' : ' gray'), ITEMS[k].n); b.dataset.tip = tipOf(k); b.onclick = () => { G.equip[slot] = k; sfx.open(); renderPanel(); }; row.appendChild(b); }
     eq.appendChild(box);
   }
@@ -497,29 +505,29 @@ function renderQuests(B) {
   if (PANEL.tab === 'world') {
     for (const w of window.WORLD) { const s = w.scene && SCN[w.scene]; const ar = s ? (s.def.arenas || []) : [];
       const r = el('div', 'row' + (G.unlocked[w.key] ? '' : ' done'), '<div class="g"><b>' + w.n + '</b>　' + (!w.scene ? '<small>（未开放）</small>' : G.unlocked[w.key] ? (G.visited[w.scene] ? '已到访' : '已解锁') : '🔒 未解锁') +
-        '<br><small>' + (ar.length ? ar.map(a => MON[a.boss].n + (G.bossDone[a.id] ? ' ✓' : ' ✗')).join('　') : (w.scene === 'town' ? '安全区：商店、旅店、委托' : w.scene === 'home' ? '种田、做饭、宠物小窝' : '')) + '</small></div>'); B.appendChild(r); }
+        '<br/><small>' + (ar.length ? ar.map(a => MON[a.boss].n + (G.bossDone[a.id] ? ' ✓' : ' ✗')).join('　') : (w.scene === 'town' ? '安全区：商店、旅店、委托' : w.scene === 'home' ? '种田、做饭、宠物小窝' : '')) + '</small></div>'); B.appendChild(r); }
     return;
   }
-  for (const q of questList()) { const r = el('div', 'row ' + (q.st === 'done' ? 'done' : q.st === 'active' ? 'act' : ''), '<div class="g"><b>' + q.t + '</b> <small>' + ({ none: '未接取', active: '进行中', done: '已完成' })[q.st] + ' · ' + q.who + '</small><br>' + q.d + (q.p ? '<br><small>进度：' + q.p + '</small>' : '') + '</div>'); B.appendChild(r); }
+  for (const q of questList()) { const r = el('div', 'row ' + (q.st === 'done' ? 'done' : q.st === 'active' ? 'act' : ''), '<div class="g"><b>' + q.t + '</b> <small>' + ({ none: '未接取', active: '进行中', done: '已完成' })[q.st] + ' · ' + q.who + '</small><br/>' + q.d + (q.p ? '<br/><small>进度：' + q.p + '</small>' : '') + '</div>'); B.appendChild(r); }
   B.appendChild(el('div', 'info', '当前目标：' + objective()));
 }
 function renderShop(B) {
   if (PANEL.tab === 'buy') for (const k of SHOP) { const it = ITEMS[k], own = it.keep && has(k), equipOwned = it.c === 'equip' && has(k);
-    const r = el('div', 'row'); r.appendChild(iconCanvas(k, 44)); r.dataset.tip = tipOf(k); r.appendChild(el('div', 'g', '<b>' + it.n + '</b> <small>持有 ' + (G.inv[k] || 0) + '</small><br><small>' + it.d + '</small>'));
+    const r = el('div', 'row'); r.appendChild(iconCanvas(k, 44)); r.dataset.tip = tipOf(k); r.appendChild(el('div', 'g', '<b>' + it.n + '</b> <small>持有 ' + (G.inv[k] || 0) + '</small><br/><small>' + it.d + '</small>'));
     const b = el('button', 'btn sm', own || equipOwned ? '已拥有' : it.price + ' 金币'); b.disabled = own || equipOwned || G.coins < it.price; b.onclick = () => { G.coins -= it.price; give(k); sfx.coin(); toast('买到了 ' + it.n + '！', 1200); renderPanel(); }; r.appendChild(b); B.appendChild(r); }
   if (PANEL.tab === 'sell') { const list = Object.keys(G.inv).filter(k => ITEMS[k] && ITEMS[k].sell && G.inv[k] > 0); if (!list.length) B.appendChild(el('div', 'info', '没有可以出售的素材。打怪、采集会获得素材。'));
-    for (const k of list) { const it = ITEMS[k], r = el('div', 'row'); r.appendChild(iconCanvas(k, 44)); r.appendChild(el('div', 'g', '<b>' + it.n + ' ×' + G.inv[k] + '</b><br><small>每个 ' + it.sell + ' 金币</small>'));
+    for (const k of list) { const it = ITEMS[k], r = el('div', 'row'); r.appendChild(iconCanvas(k, 44)); r.appendChild(el('div', 'g', '<b>' + it.n + ' ×' + G.inv[k] + '</b><br/><small>每个 ' + it.sell + ' 金币</small>'));
       const b1 = el('button', 'btn sm', '卖 1'); b1.onclick = () => { take(k); G.coins += it.sell; sfx.coin(); renderPanel(); }; const b2 = el('button', 'btn sm gray', '全部'); b2.onclick = () => { G.coins += it.sell * G.inv[k]; delete G.inv[k]; sfx.coin(); renderPanel(); };
       r.appendChild(b1); r.appendChild(b2); B.appendChild(r); } }
   if (PANEL.tab === 'craft') { B.appendChild(el('div', 'info', '3 颗低阶捕捉石 + 金币 → 1 颗高一阶的捕捉石。'));
-    for (let i = 0; i < 4; i++) { const a = STONES[i], b = STONES[i + 1], fee = [5, 15, 40, 90][i], r = el('div', 'row'); r.appendChild(iconCanvas(b, 44)); r.appendChild(el('div', 'g', '<b>' + ITEMS[a].n + ' ×3 → ' + ITEMS[b].n + '</b><br><small>持有 ' + (G.inv[a] || 0) + ' 颗 · 手续费 ' + fee + ' 金币</small>'));
+    for (let i = 0; i < 4; i++) { const a = STONES[i], b = STONES[i + 1], fee = [5, 15, 40, 90][i], r = el('div', 'row'); r.appendChild(iconCanvas(b, 44)); r.appendChild(el('div', 'g', '<b>' + ITEMS[a].n + ' ×3 → ' + ITEMS[b].n + '</b><br/><small>持有 ' + (G.inv[a] || 0) + ' 颗 · 手续费 ' + fee + ' 金币</small>'));
       const bt = el('button', 'btn sm', '合成'); bt.disabled = (G.inv[a] || 0) < 3 || G.coins < fee; bt.onclick = () => { take(a, 3); G.coins -= fee; give(b); sfx.reward(); toast('合成了 ' + ITEMS[b].n + '！', 1400); renderPanel(); }; r.appendChild(bt); B.appendChild(r); } }
 }
 function toggleMap(v) {
   if (v) { if (R.ui) return; R.ui = 'wmap'; const L = $('wlinks'); L.innerHTML = '';
     for (const w of window.WORLD) { const open = w.scene && G.unlocked[w.key], here = w.scene === R.scene; const d = el('div', 'wl' + (open ? '' : ' dim') + (here ? ' here' : ''), (here ? '📍' : open ? '' : '🔒') + w.n + (!w.scene ? '（未开放）' : ''));
       d.style.left = w.x + '%'; d.style.top = w.y + '%'; d.dataset.tip = !w.scene ? '后续版本开放' : open ? (here ? '你在这里' : '点击快速旅行') : '尚未解锁：' + unlockHint(w.key);
-      d.onclick = () => { if (!open || here) return; if (R.fight) return toast('战斗中无法旅行！', 1500, true); toggleMap(false); go(w.scene, 'start'); }; L.appendChild(d); }
+      d.onclick = () => { if (!w.scene) return toast('「' + w.n + '」将在第三章开放，敬请期待！', 2200); if (!open) return toast('尚未解锁：' + unlockHint(w.key), 2200, true); if (here) return toast('你就在这里', 1200); if (R.fight) return toast('战斗中无法旅行！', 1500, true); toggleMap(false); go(w.scene, 'start'); }; L.appendChild(d); }
     $('wmap').classList.remove('hidden'); sfx.open(); clearKeys(); }
   else if (R.ui === 'wmap') { R.ui = null; $('wmap').classList.add('hidden'); $('tip').classList.add('hidden'); }
 }
@@ -527,11 +535,278 @@ const unlockHint = k => k === 'town' ? '完成小花的委托' : (k === 'jungle'
 function openSettings() { $('optSfx').checked = SET.sfx; $('optBgm').checked = SET.bgm; if (R.started && R.ui) return; if (R.started) { R.ui = 'settings'; clearKeys(); } $('settings').classList.remove('hidden'); $('saveBtn').disabled = !R.started; $('toTitle').disabled = !R.started; $('qBtn2').disabled = !R.started; }
 function closeSettings() { if (R.ui === 'settings') R.ui = null; $('settings').classList.add('hidden'); }
 function closeChapter() { R.ui = null; $('chapter').classList.add('hidden'); }
+
+/* ===================== v0.4.6: gear stats · shops (blacksmith / merchant / stall / chief) · watchdog · anti-stuck ===================== */
+const SHOPS = window.DATA.SHOPS, RECIPES = window.DATA.RECIPES, RARE = window.DATA.RARE, SATLAS = window.DATA.SATLAS || { cells: {} };
+const REGN = { grass: '草原', jungle: '丛林', snow: '冰雪山', lava: '火山' };
+function fixSave() { if (!G) return; G.equip = G.equip || { weapon: null, armor: null }; if (G.equip.ring === undefined) G.equip.ring = null; G.enh = G.enh || {}; G.regKills = G.regKills || {}; G.stats = G.stats || {}; }
+const ENH_MAX = 5;
+function gstat(k, key) { const it = ITEMS[k]; if (!it) return 0; const b = it[key] || 0, L = (G.enh && G.enh[k]) || 0; if (!L || !b) return b;
+  if (key === 'atk' || key === 'def' || key === 'hp') return b + Math.max(L, Math.round(b * 0.12 * L)); if (key === 'crit') return b + L; return b; }
+function eqSum(key) { if (!G || !G.equip) return 0; let s = 0; for (const sl of ['weapon', 'armor', 'ring']) { const k = G.equip[sl]; if (k && ITEMS[k]) s += gstat(k, key); } return s; }
+const isEq = k => !!G && !!G.equip && (G.equip.weapon === k || G.equip.armor === k || G.equip.ring === k);
+const critC = () => 0.1 + eqSum('crit') / 100;
+const spdMul = () => 1 + eqSum('spd');
+const wType = () => (ITEMS[G.equip.weapon] || {}).wt || 'stone';
+const rangeMul = () => 1 + ((ITEMS[G.equip.weapon] || {}).rng || 0);
+const rarOf = k => (ITEMS[k] && ITEMS[k].r) || 1;
+const rarCol = k => RARE[rarOf(k)].c;
+const enhName = k => ITEMS[k].n + ((G.enh && G.enh[k]) ? ' +' + G.enh[k] : '');
+function statLine(k, withEnh) { const it = ITEMS[k], f = key => withEnh === false ? (it[key] || 0) : gstat(k, key), out = [];
+  if (f('atk')) out.push('攻击 ' + f('atk')); if (f('def')) out.push('防御 ' + f('def')); if (f('hp')) out.push('生命 +' + f('hp'));
+  if (f('crit')) out.push('暴击 +' + f('crit') + '%'); if (it.spd) out.push('移速 +' + Math.round(it.spd * 100) + '%'); if (it.rng) out.push('射程 +' + Math.round(it.rng * 100) + '%');
+  if (it.wt === 'bow') out.push('射箭'); return out.join(' · '); }
+function equipItem(k) { const it = ITEMS[k]; if (!it || !it.slot || it.slot === 'acc' || !has(k)) return; fixSave(); G.equip[it.slot] = k; sfx.open(); toast('装备了 ' + enhName(k) + (it.wt === 'bow' ? '（改为射箭）' : ''), 1400); }
+function unequip(slot) { fixSave(); G.equip[slot] = null; sfx.open(); }
+/* ---- lazy shop art (WebP atlas + PNG fallback; forge background) ---- */
+const SA = { img: null, loading: null, bg: {} };
+function loadShopArt() {
+  if (SA.img) return Promise.resolve(); if (SA.loading) return SA.loading;
+  SA.loading = loadImg('assets/shop/shop_atlas.' + (ANIM_ON ? 'webp' : 'png')).then(im => { SA.img = im; if (R.ui === 'shop') renderShopUI(); else if (R.ui === 'panel') renderPanel(); })
+    .catch(e => { console.warn('shop art', e); SA.loading = null; });
+  return SA.loading;
+}
+function shopBg(kind) { const box = $('shopBox'); box.className = 'panel box bg-' + kind; box.style.backgroundImage = ''; if (kind !== 'forge') return;
+  if (SA.bg.forge) { box.style.backgroundImage = 'url(' + SA.bg.forge + ')'; return; }
+  assetURL('assets/shop/forge_bg.' + (ANIM_ON ? 'webp' : 'jpg')).then(u => { SA.bg.forge = u; if (R.ui === 'shop' && SH.cfg && SH.cfg.bg === 'forge') box.style.backgroundImage = 'url(' + u + ')'; }).catch(() => {}); }
+function atlasDraw(c, key, x, y, s) { const r = SA.img && SATLAS.cells[key]; if (!r) return false; c.drawImage(SA.img, r[0], r[1], r[2], r[3], x - s / 2, y - s / 2, s, s); return true; }
+function sIcon(k, s) { const cv = document.createElement('canvas'); cv.width = cv.height = s * 2; const c = cv.getContext('2d'), it = ITEMS[k];
+  if (!atlasDraw(c, (it && it.ic) || k, s, s, s * 2)) { if (it) drawIcon(c, k, s, s, s * 2); else if (k === 'coin' && IM.icons) drawIcon(c, 'coin', s, s, s * 2); else { c.fillStyle = 'rgba(255,240,200,.55)'; c.strokeStyle = 'rgba(60,40,20,.55)'; c.lineWidth = Math.max(2, s * .12); c.beginPath(); c.arc(s, s, s * .62, 0, 6.3); c.fill(); c.stroke(); } }
+  cv.className = 'ic'; return cv; }
+function coinSpan(n, cls) { const sp = el('span', 'price' + (cls ? ' ' + cls : '')); sp.appendChild(sIcon('coin', 12)); sp.appendChild(el('b', '', String(n))); return sp; }
+/* ---- shop UI ---- */
+const SH = { id: null, cfg: null, tab: null, sel: null, filt: 'all', sfilt: 'all', cf: null };
+const TABN = { view: ['图鉴', 't_view'], buy: ['购买', 't_buy'], sell: ['出售', 't_sell'], forge: ['锻造', 't_forge'], enh: ['强化', 't_forge'], craft: ['合成捕捉石', 'stone_p'], inn: ['住宿', 't_food'], quest: ['主线委托', 't_quest'], bounty: ['每日悬赏', 't_quest'] };
+function openShop(id, tab) {
+  if (!R.started) return; if (R.ui && R.ui !== 'shop') return; closeDlg(); closeMenu(); fixSave();
+  SH.id = id; SH.cfg = SHOPS[id] || SHOPS.merchant; SH.tab = SH.cfg.tabs.includes(tab) ? tab : SH.cfg.tabs[0]; SH.sel = null; SH.cf = null;
+  R.ui = 'shop'; clearKeys(); joy.x = joy.y = 0;
+  try { shopBg(SH.cfg.bg); renderShopUI(); $('shop').classList.remove('hidden'); sfx.open(); }
+  catch (e) { console.error(e); closeShop(); toast('商店打开失败，已自动关闭（' + e.message + '）', 2600, true); return; }
+  loadShopArt();
+}
+function closeShop() { $('shop').classList.add('hidden'); $('shConfirm').classList.add('hidden'); $('tip').classList.add('hidden'); SH.cf = null; if (R.ui === 'shop') R.ui = null; clearKeys(); if (G) saveGame(true); }
+function shConfirm(html, okText, fn, noText) { SH.cf = fn; $('shCfText').innerHTML = html; $('shCfOk').textContent = okText || '确定'; $('shCfNo').textContent = noText || '取消'; $('shCfNo').classList.toggle('hidden', noText === false); $('shConfirm').classList.remove('hidden'); }
+function shCfClose() { SH.cf = null; $('shConfirm').classList.add('hidden'); }
+function shRefresh() { try { renderShopUI(); } catch (e) { console.error(e); toast('界面刷新出错：' + e.message, 2000, true); } }
+function renderShopUI() {
+  if (!SH.cfg) return; $('shTitle').textContent = SH.cfg.title; $('shCoinN').textContent = G.coins;
+  const ci = $('shCoinIc'), cc = ci.getContext('2d'); cc.clearRect(0, 0, 44, 44); if (!atlasDraw(cc, 'coin', 22, 22, 44) && IM.icons) drawIcon(cc, 'coin', 22, 22, 44);
+  const T = $('shTabs'); T.innerHTML = '';
+  for (const k of SH.cfg.tabs) { const b = el('button', 'stab' + (SH.tab === k ? ' on' : '')); b.appendChild(sIcon(TABN[k][1], 12)); b.appendChild(el('span', '', TABN[k][0])); b.dataset.tab = k;
+    b.onclick = () => { SH.tab = k; SH.sel = null; sfx.talk(); shRefresh(); $('shBody').scrollTop = 0; }; T.appendChild(b); }
+  const B = $('shBody'); B.innerHTML = '';
+  ({ view: shView, buy: shBuy, sell: shSell, forge: shForge, enh: shEnh, craft: shCraft, inn: shInn, quest: shQuest, bounty: shBounty })[SH.tab](B);
+}
+function rowFor(k, nameExtra) { const it = ITEMS[k], r = el('div', 'srow'); r.style.setProperty('--rc', rarCol(k)); const ic = el('div', 'icw'); ic.appendChild(sIcon(k, 24)); r.appendChild(ic);
+  const g = el('div', 'g'); const nm = el('div', 'nm'); nm.textContent = enhName(k) + (nameExtra || ''); nm.style.color = it.r ? rarCol(k) : ''; g.appendChild(nm);
+  const st = statLine(k); const sub = el('div', 'sst'); sub.textContent = (it.r ? RARE[it.r].n + ' · ' : '') + (st || it.d); g.appendChild(sub); r.appendChild(g); return r; }
+const FILTERS = [['all', '全部'], ['blade', '刀剑'], ['bow', '弓箭'], ['armor', '服装'], ['ring', '戒指']];
+const fOK = (k, f) => { const it = ITEMS[k]; return f === 'all' || (f === 'blade' && it.wt === 'blade') || (f === 'bow' && it.wt === 'bow') || (f === 'armor' && it.slot === 'armor') || (f === 'ring' && it.slot === 'ring'); };
+function chips(B, list, cur, set) { const c = el('div', 'chips'); for (const [k, n] of list) { const b = el('button', 'chip' + (cur === k ? ' on' : '')); b.textContent = n; b.onclick = () => { set(k); shRefresh(); }; c.appendChild(b); } B.appendChild(c); }
+function shView(B) {
+  chips(B, FILTERS, SH.filt, k => { SH.filt = k; SH.sel = null; });
+  const wrap = el('div', 'sview'), grid = el('div', 'sgrid'), det = el('div', 'sdet');
+  const list = (SH.cfg.catalog || SH.cfg.goods).filter(k => ITEMS[k] && ITEMS[k].c === 'equip' && fOK(k, SH.filt));
+  if (!SH.sel || !list.includes(SH.sel)) SH.sel = list[0];
+  for (const k of list) { const d = el('div', 'scard' + (SH.sel === k ? ' sel' : '')); d.style.setProperty('--rc', rarCol(k)); d.appendChild(sIcon(k, 26)); d.dataset.k = k;
+    if (has(k)) d.appendChild(el('span', 'own', isEq(k) ? '装备中' : '已拥有')); const nm = el('small', 'cn'); nm.textContent = ITEMS[k].n; d.appendChild(nm);
+    d.onclick = () => { SH.sel = k; sfx.talk(); shRefresh(); }; grid.appendChild(d); }
+  wrap.appendChild(det); wrap.appendChild(grid); B.appendChild(wrap);
+  const k = SH.sel; if (!k) { det.textContent = '没有这类装备'; return; } const it = ITEMS[k];
+  det.style.setProperty('--rc', rarCol(k)); const top = el('div', 'dtop'); const big = el('div', 'bigic'); big.appendChild(sIcon(k, 40)); top.appendChild(big);
+  const tt = el('div', 'g'); const nm = el('div', 'nm'); nm.textContent = enhName(k); nm.style.color = rarCol(k); tt.appendChild(nm);
+  const rr = el('div', 'rar'); rr.textContent = RARE[rarOf(k)].n + ' · ' + ({ weapon: it.wt === 'bow' ? '弓箭' : '刀剑', armor: '服装', ring: '戒指' })[it.slot]; rr.style.background = rarCol(k); tt.appendChild(rr); top.appendChild(tt); det.appendChild(top);
+  const st = el('div', 'dstat'); st.textContent = statLine(k); det.appendChild(st);
+  const cur = G.equip[it.slot]; if (cur !== k) { const cmp = el('div', 'cmp'), parts = []; for (const [key, n] of [['atk', '攻击'], ['def', '防御'], ['hp', '生命'], ['crit', '暴击']]) { const dv = gstat(k, key) - (cur ? gstat(cur, key) : 0); if (dv) parts.push(n + (dv > 0 ? ' +' : ' ') + dv); }
+    cmp.textContent = '对比当前' + (cur ? '「' + ITEMS[cur].n + '」' : '（空）') + '：' + (parts.join('，') || '差不多'); det.appendChild(cmp); }
+  const ds = el('div', 'dd'); ds.textContent = it.d; det.appendChild(ds);
+  const row = el('div', 'row2'); det.appendChild(row);
+  if (has(k)) { const b = el('button', 'btn sm', isEq(k) ? '已装备' : '装备'); b.disabled = isEq(k); b.onclick = () => { equipItem(k); shRefresh(); }; row.appendChild(b); }
+  else if (it.forgeOnly) { const b = el('button', 'btn sm', '去锻造'); b.onclick = () => { SH.tab = 'forge'; shRefresh(); }; row.appendChild(b); }
+  else if (it.price) { const b = el('button', 'btn sm buy'); b.appendChild(el('span', '', '购买 ')); b.appendChild(coinSpan(it.price)); b.disabled = G.coins < it.price; b.onclick = () => buyItem(k, 1); row.appendChild(b); if (G.coins < it.price) row.appendChild(el('small', 'need', '还差 ' + (it.price - G.coins) + ' 金币')); }
+}
+function buyItem(k, n) { const it = ITEMS[k], cost = it.price * n; if (G.coins < cost) return toast('金币不够！还差 ' + (cost - G.coins), 1400, true);
+  shConfirm('花 <b>' + cost + '</b> 金币购买「' + it.n + '」' + (n > 1 ? '×' + n : '') + '？', '购买', () => {
+    if (G.coins < cost) return; G.coins -= cost; give(k, n); sfx.coin(); G.stats.spent = (G.stats.spent || 0) + cost;
+    if (it.c === 'equip' && it.slot && it.slot !== 'acc') { shRefresh(); shConfirm('买到了「' + it.n + '」！<br/>' + statLine(k) + '<br/>现在就装备吗？', '装备', () => { equipItem(k); shRefresh(); }, '稍后'); return; }
+    toast('买到了 ' + it.n + (n > 1 ? '×' + n : '') + '！', 1200); shRefresh(); }); }
+function shBuy(B) {
+  const goods = SH.cfg.goods.filter(k => ITEMS[k] && ITEMS[k].price);
+  if (SH.cfg.catalog) chips(B, FILTERS.concat([['mat', '材料']]), SH.filt, k => { SH.filt = k; });
+  for (const k of goods) { const it = ITEMS[k]; if (SH.cfg.catalog && SH.filt !== 'all' && !(SH.filt === 'mat' ? it.c === 'mat' : it.c === 'equip' && fOK(k, SH.filt))) continue;
+    const owned = (it.c === 'equip') && has(k), r = rowFor(k, owned ? (isEq(k) ? '（装备中）' : '（已拥有）') : (G.inv[k] ? '  持有 ' + G.inv[k] : '')); r.dataset.k = k;
+    const b = el('button', 'btn sm buy'); if (owned) b.textContent = '已拥有'; else b.appendChild(coinSpan(it.price)); b.disabled = owned || G.coins < it.price; b.onclick = () => buyItem(k, 1); r.appendChild(b);
+    if (!owned && it.c !== 'equip') { const b5 = el('button', 'btn sm gray', '×5'); b5.disabled = G.coins < it.price * 5; b5.onclick = () => buyItem(k, 5); r.appendChild(b5); }
+    B.appendChild(r); }
+}
+const sellVal = k => { const it = ITEMS[k], L = (G.enh && G.enh[k]) || 0; return Math.floor((it.sell || 0) * (1 + 0.25 * L)); };
+const questNeed = k => (G.q.qj === 'active' && k === 'm_jungle_1') || (G.q.qs === 'active' && k === 'm_snow_1') || (G.q.ql === 'active' && k === 'm_lava_3');
+function shSell(B) {
+  chips(B, [['all', '全部'], ['equip', '装备'], ['mat', '材料'], ['other', '其他']], SH.sfilt, k => { SH.sfilt = k; });
+  const list = Object.keys(G.inv).filter(k => ITEMS[k] && sellVal(k) > 0 && G.inv[k] > 0)
+    .filter(k => SH.sfilt === 'all' || (SH.sfilt === 'equip' ? ITEMS[k].c === 'equip' : SH.sfilt === 'mat' ? ITEMS[k].c === 'mat' : ITEMS[k].c !== 'equip' && ITEMS[k].c !== 'mat'))
+    .sort((a, b) => (ITEMS[b].c === 'equip') - (ITEMS[a].c === 'equip') || sellVal(b) - sellVal(a));
+  const total = list.filter(k => ITEMS[k].c === 'mat' && ITEMS[k].d.indexOf('掉落') >= 0 && !questNeed(k)).reduce((s, k) => s + sellVal(k) * G.inv[k], 0);
+  const top = el('div', 'info'); top.textContent = list.length ? '卖价约为买价的 40~45%。装备中的物品需要先卸下。' : '没有可以出售的东西。打怪、采集会获得素材。'; B.appendChild(top);
+  if (total > 0) { const b = el('button', 'btn sm sellall'); b.appendChild(el('span', '', '一键卖出全部怪物素材 ')); b.appendChild(coinSpan(total)); b.onclick = () => shConfirm('卖出背包里所有怪物掉落的素材（委托需要的除外），获得 <b>' + total + '</b> 金币？', '全部卖出', () => {
+      let g = 0; for (const k of Object.keys(G.inv)) if (ITEMS[k] && ITEMS[k].c === 'mat' && ITEMS[k].d.indexOf('掉落') >= 0 && !questNeed(k)) { g += sellVal(k) * G.inv[k]; delete G.inv[k]; } G.coins += g; G.stats.earned = (G.stats.earned || 0) + g; sfx.coin(); toast('卖出素材，获得 ' + g + ' 金币', 1600); shRefresh(); }); B.appendChild(b); }
+  for (const k of list) { const it = ITEMS[k], v = sellVal(k), r = rowFor(k, ' ×' + G.inv[k]); r.dataset.k = k; r.appendChild(coinSpan(v, 'each'));
+    const eq = isEq(k), qn = questNeed(k);
+    const b1 = el('button', 'btn sm', eq ? '装备中' : '卖 1'); b1.disabled = eq; b1.onclick = () => sellItem(k, 1); r.appendChild(b1);
+    if (G.inv[k] > 1 && !eq) { const b2 = el('button', 'btn sm gray', '全部'); b2.onclick = () => sellItem(k, G.inv[k]); r.appendChild(b2); }
+    if (qn) r.appendChild(el('small', 'need', '委托需要'));
+    B.appendChild(r); }
+}
+function sellItem(k, n) { const it = ITEMS[k]; if (isEq(k)) return toast('先卸下这件装备', 1200, true); n = Math.min(n, G.inv[k] || 0); if (!n) return; const g = sellVal(k) * n;
+  shConfirm('出售「' + enhName(k) + '」×' + n + '，获得 <b>' + g + '</b> 金币？' + (questNeed(k) ? '<br/><small>注意：这是委托需要的素材！</small>' : '') + (it.c === 'equip' ? '<br/><small>装备卖掉后可以再买回来，但强化等级会清空。</small>' : ''), '出售', () => {
+    if ((G.inv[k] || 0) < n || isEq(k)) return; take(k, n); if (!G.inv[k] && G.enh) delete G.enh[k]; G.coins += g; G.stats.earned = (G.stats.earned || 0) + g; sfx.coin(); toast('卖出 ' + it.n + '×' + n + '，+' + g + ' 金币', 1400); shRefresh(); }); }
+function needList(row, need, gold) { const box = el('div', 'needs'); let ok = true;
+  for (const [k, n] of need) { const have = G.inv[k] || 0, s = el('span', 'nd' + (have >= n ? ' ok' : ' no')); s.appendChild(sIcon(k, 11)); s.appendChild(el('span', '', (ITEMS[k] ? ITEMS[k].n : k) + ' ' + have + '/' + n)); if (have < n) ok = false; box.appendChild(s); }
+  if (gold) { const s = el('span', 'nd' + (G.coins >= gold ? ' ok' : ' no')); s.appendChild(coinSpan(gold)); if (G.coins < gold) ok = false; box.appendChild(s); } row.appendChild(box); return ok; }
+function shForge(B) {
+  B.appendChild(el('div', 'info', '用金币和怪物素材锻造装备。精金锭由 3 块铁矿石炼成（坚硬的怪物掉铁矿石，小BOSS掉精金锭）。传说装备只能在这里锻造。'));
+  for (const rc of RECIPES) { const k = rc.out, it = ITEMS[k], owned = it.c === 'equip' && has(k), r = rowFor(k, rc.n > 1 ? ' ×' + rc.n : ''); r.dataset.k = k; r.classList.add('tall');
+    const g = r.querySelector('.g'); const ds = el('div', 'sst'); ds.textContent = '配方：' + rc.d; g.appendChild(ds); const ok = needList(g, rc.need, rc.gold);
+    const b = el('button', 'btn sm', owned ? '已拥有' : '锻造'); b.disabled = !ok || owned; b.onclick = () => shConfirm('消耗材料和 <b>' + rc.gold + '</b> 金币，锻造「' + it.n + '」？', '开始锻造', () => {
+      for (const [m, n] of rc.need) if (!has(m, n)) return; if (G.coins < rc.gold) return; for (const [m, n] of rc.need) take(m, n); G.coins -= rc.gold; give(k, rc.n || 1); sfx.reward(); G.stats.forged = (G.stats.forged || 0) + 1;
+      if (it.c === 'equip') { shRefresh(); shConfirm('叮——当！锻造成功：「' + it.n + '」<br/>' + statLine(k) + '<br/>现在装备吗？', '装备', () => { equipItem(k); shRefresh(); }, '稍后'); } else { toast('锻造成功：' + it.n, 1400); shRefresh(); } });
+    r.appendChild(b); B.appendChild(r); }
+}
+function enhCost(k) { const it = ITEMS[k], L = (G.enh[k] || 0), v = it.price || it.val || 60; const need = [['ore', L + 1]]; if (it.slot === 'weapon') need.push(['whet', 1]); if (L >= 2) need.push(['ingot', L - 1]); return { gold: Math.max(20, Math.round(v * 0.2 * (L + 1))), need }; }
+function shEnh(B) {
+  B.appendChild(el('div', 'info', '强化：每级提升攻击/防御/生命约 12%，暴击 +1%，最高 +5。需要铁矿石（武器还要磨刀石），+3 起需要精金锭。100% 成功！'));
+  const list = Object.keys(G.inv).filter(k => ITEMS[k] && ITEMS[k].c === 'equip' && ITEMS[k].slot && ITEMS[k].slot !== 'acc').sort((a, b) => isEq(b) - isEq(a) || rarOf(b) - rarOf(a));
+  if (!list.length) B.appendChild(el('div', 'info', '你还没有可以强化的装备。先去「购买」看看吧。'));
+  for (const k of list) { const L = G.enh[k] || 0, r = rowFor(k, isEq(k) ? '（装备中）' : ''); r.dataset.k = k; r.classList.add('tall'); const g = r.querySelector('.g');
+    if (L >= ENH_MAX) { g.appendChild(el('div', 'sst', '已强化到满级 +' + ENH_MAX)); B.appendChild(r); continue; }
+    G.enh[k] = L + 1; const nxt = statLine(k); G.enh[k] = L || undefined; if (!L) delete G.enh[k];
+    const nx = el('div', 'sst up'); nx.textContent = '+' + (L + 1) + '：' + nxt; g.appendChild(nx); const c = enhCost(k), ok = needList(g, c.need, c.gold);
+    const b = el('button', 'btn sm', '强化'); b.disabled = !ok; b.onclick = () => shConfirm('把「' + enhName(k) + '」强化到 +' + (L + 1) + '？<br/>花费 <b>' + c.gold + '</b> 金币和材料。', '强化', () => {
+      const c2 = enhCost(k); for (const [m, n] of c2.need) if (!has(m, n)) return; if (G.coins < c2.gold) return; for (const [m, n] of c2.need) take(m, n); G.coins -= c2.gold; G.enh[k] = (G.enh[k] || 0) + 1; sfx.reward(); toast('强化成功！' + enhName(k), 1500); shRefresh(); });
+    r.appendChild(b); B.appendChild(r); }
+}
+function shCraft(B) { B.appendChild(el('div', 'info', '3 颗低阶捕捉石 + 金币 → 1 颗高一阶的捕捉石。'));
+  for (let i = 0; i < 4; i++) { const a = STONES[i], b = STONES[i + 1], fee = [5, 15, 40, 90][i], r = rowFor(b, ''); r.dataset.k = b; const g = r.querySelector('.g'); g.querySelector('.sst').textContent = ITEMS[a].n + ' ×3 → ' + ITEMS[b].n; const ok = needList(g, [[a, 3]], fee);
+    const bt = el('button', 'btn sm', '合成'); bt.disabled = !ok; bt.onclick = () => { if ((G.inv[a] || 0) < 3 || G.coins < fee) return; take(a, 3); G.coins -= fee; give(b); sfx.reward(); toast('合成了 ' + ITEMS[b].n + '！', 1400); shRefresh(); }; r.appendChild(bt); B.appendChild(r); } }
+function shInn(B) { B.appendChild(el('div', 'info', '在风车旅店住一晚：回满生命、进入新的一天（每日悬赏刷新），并把复活点设在旅店。'));
+  const r1 = el('div', 'srow'); r1.appendChild(el('div', 'g', '<div class="nm">住一晚</div><div class="sst">回满生命 · 复活点设为旅店</div>')); r1.appendChild(coinSpan(10, 'each'));
+  const b1 = el('button', 'btn sm', '住宿'); b1.disabled = G.coins < 10; b1.onclick = () => { if (G.coins < 10) return; G.coins -= 10; G.checkpoint = { scene: 'town', at: [600, 640], name: '风车旅店' }; closeShop(); restNight('在风车旅店睡了个好觉！复活点已设为旅店'); }; r1.appendChild(b1); B.appendChild(r1);
+  const r2 = el('div', 'srow'); r2.appendChild(el('div', 'g', '<div class="nm">只设复活点</div><div class="sst">免费</div>')); const b2 = el('button', 'btn sm gray', '设置'); b2.onclick = () => { G.checkpoint = { scene: 'town', at: [600, 640], name: '风车旅店' }; toast('复活点已设为风车旅店', 1600); shRefresh(); }; r2.appendChild(b2); B.appendChild(r2); }
+/* ---- chief: quest board + daily bounties ---- */
+function chiefQ2Accept() { G.q.q2 = 'active'; G.unlocked.jungle = G.unlocked.snow = G.unlocked.lava = true; toast('接到委托：浮岛的守护者 · 解锁丛林 / 冰雪山 / 火山', 3200); sfx.reward(); saveGame(true); }
+function shQuest(B) {
+  for (const q of questList()) { const r = el('div', 'srow quest' + (q.st === 'done' ? ' done' : q.st === 'active' ? ' act' : '')); const ic = el('div', 'icw'); ic.appendChild(sIcon('t_quest', 22)); r.appendChild(ic);
+    const g = el('div', 'g'); const nm = el('div', 'nm'); nm.textContent = q.t + '　' + ({ none: '未接取', active: '进行中', done: '已完成' })[q.st]; g.appendChild(nm); const w = el('div', 'sst'); w.textContent = '委托人：' + q.who; g.appendChild(w);
+    const d = el('div', 'dd'); d.textContent = q.d + (q.p ? '（进度：' + q.p + '）' : ''); g.appendChild(d); r.appendChild(g);
+    if (q.id === 'q2') { if (q.st === 'none') { const b = el('button', 'btn sm', '接受'); b.disabled = G.q.q1 !== 'done' && !G.unlocked.town; b.onclick = () => { chiefQ2Accept(); shRefresh(); }; r.appendChild(b); }
+      else if (q.st === 'active') { const b = el('button', 'btn sm', '汇报'); b.disabled = bigDone() < 3; b.onclick = () => { if (bigDone() < 3) return; G.q.q2 = 'done'; const n = R.npcs.find(x => x.id === 'chief') || player; closeShop(); reward(200, [['stone_r', 1], ['bigpotion', 2]], '委托完成！获得 200 金币、红宝捕捉石', n.x, n.y); setTimeout(chapterDone, 1400); }; r.appendChild(b); } }
+    B.appendChild(r); }
+  B.appendChild(el('div', 'info', '当前目标：' + objective()));
+}
+function bounties() { fixSave();
+  if (!G.bounty || G.bounty.day !== G.day) { const regs = ['grass', 'jungle', 'snow', 'lava'].filter(r => G.unlocked[r]); const L = { grass: 1, jungle: 2, snow: 3, lava: 4 }, list = [];
+    for (let i = 0; i < 3; i++) { const reg = regs[(G.day + i) % regs.length], lv = L[reg];
+      if (i !== 1) { const need = 5 + ((G.day + i * 3) % 4); list.push({ k: 'kill', reg, need, g: 15 + need * 3 * lv, ore: lv >= 2 ? 2 : 1, st: 'open', base: 0 }); }
+      else { const mat = 'm_' + reg + '_' + (1 + G.day % 3), need = 3; list.push({ k: 'give', reg, mat, need, g: 20 + 12 * lv + ITEMS[mat].sell * need, ore: 1, st: 'open' }); } }
+    G.bounty = { day: G.day, list }; }
+  return G.bounty.list; }
+const bProg = b => b.k === 'kill' ? Math.min(b.need, (G.regKills[b.reg] || 0) - b.base) : Math.min(b.need, G.inv[b.mat] || 0);
+function shBounty(B) {
+  B.appendChild(el('div', 'info', '每天 3 个悬赏（在旅店或家里睡觉后刷新）。接下后完成目标，回来领金币和铁矿石。'));
+  for (const b of bounties()) { const r = el('div', 'srow' + (b.st === 'claimed' ? ' done' : b.st === 'active' ? ' act' : '')); const ic = el('div', 'icw'); ic.appendChild(b.k === 'kill' ? sIcon('t_forge', 22) : sIcon(b.mat, 22)); r.appendChild(ic);
+    const g = el('div', 'g'); const nm = el('div', 'nm'); nm.textContent = b.k === 'kill' ? '讨伐：在' + REGN[b.reg] + '击败 ' + b.need + ' 只怪物' : '收集：交给村长 ' + ITEMS[b.mat].n + ' ×' + b.need; g.appendChild(nm);
+    const p = el('div', 'sst'); p.textContent = (b.st === 'open' ? '未接取' : b.st === 'claimed' ? '已领取' : '进度 ' + bProg(b) + '/' + b.need) + ' · 奖励'; p.appendChild(coinSpan(b.g)); p.appendChild(el('span', '', ' + 铁矿石×' + b.ore)); g.appendChild(p); r.appendChild(g);
+    if (b.st === 'open') { const bt = el('button', 'btn sm', '接取'); bt.onclick = () => { b.st = 'active'; b.base = G.regKills[b.reg] || 0; sfx.open(); toast('接取悬赏！', 1200); shRefresh(); }; r.appendChild(bt); }
+    else if (b.st === 'active') { const bt = el('button', 'btn sm', '交付'); bt.disabled = bProg(b) < b.need; bt.onclick = () => { if (bProg(b) < b.need) return; if (b.k === 'give') take(b.mat, b.need); b.st = 'claimed'; G.coins += b.g; give('ore', b.ore); G.stats.earned = (G.stats.earned || 0) + b.g; sfx.reward(); setTimeout(() => sfx.coin(), 300); toast('悬赏完成！+' + b.g + ' 金币、铁矿石×' + b.ore, 2200); shRefresh(); }; r.appendChild(bt); }
+    B.appendChild(r); }
+}
+/* ---- monster ore drops ---- */
+function oreDrops(m, drops) { const role = m.d.role; G.regKills = G.regKills || {}; G.regKills[m.d.reg] = (G.regKills[m.d.reg] || 0) + 1;
+  if (role === 'big') drops.push(['ingot', 2], ['ore', 3]); else if (role === 'mini') drops.push(['ingot', 1], ['ore', 2]);
+  else if (Math.random() < (role === 'tank' || role === 'mimic' ? 0.4 : 0.1)) drops.push(['ore', 1]); }
+/* ---- arrow projectile (bows) ---- */
+function drawArrow(x, y, ang, A, col) { ctx.save(); ctx.translate(x, y); ctx.rotate(ang); const L = 30 * A; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
+  ctx.strokeStyle = OUT; ctx.lineWidth = 5.5 * A; ctx.beginPath(); ctx.moveTo(-L / 2, 0); ctx.lineTo(L / 2, 0); ctx.stroke(); ctx.strokeStyle = '#c08a4a'; ctx.lineWidth = 2.6 * A; ctx.stroke();
+  ctx.fillStyle = '#dfe4ea'; ctx.strokeStyle = OUT; ctx.lineWidth = 2.2 * A; ctx.beginPath(); ctx.moveTo(L / 2 + 8 * A, 0); ctx.lineTo(L / 2 - 2 * A, -5 * A); ctx.lineTo(L / 2 - 2 * A, 5 * A); ctx.closePath(); ctx.fill(); ctx.stroke();
+  ctx.fillStyle = col; for (const sgn of [-1, 1]) { ctx.beginPath(); ctx.moveTo(-L / 2 + 6 * A, 0); ctx.lineTo(-L / 2 - 3 * A, sgn * 6 * A); ctx.lineTo(-L / 2 - 6 * A, sgn * 5 * A); ctx.lineTo(-L / 2 - 1 * A, 0); ctx.closePath(); ctx.fill(); ctx.stroke(); } ctx.restore(); }
+/* ---- watchdog: releases any stuck UI / input lock ---- */
+const UI_EL = { panel: 'panel', shop: 'shop', wmap: 'wmap', settings: 'settings', chapter: 'chapter', card: 'card' };
+const WD = { bad: 0, trT: 0, fixes: 0 };
+function watchdog() {
+  if (!R.started) return; const vis = id => { const e = $(id); return !!e && !e.classList.contains('hidden'); }; let fixed = '';
+  const bad = (R.ui && !(UI_EL[R.ui] && vis(UI_EL[R.ui]))) || (R.menu && !vis('menu')) || (R.dlg && !vis('dlg')) || (R.catchG && !vis('catch'));
+  WD.bad = bad ? WD.bad + 0.5 : 0;
+  if (WD.bad >= 1) { if (R.ui && !(UI_EL[R.ui] && vis(UI_EL[R.ui]))) { if (UI_EL[R.ui]) $(UI_EL[R.ui]).classList.add('hidden'); fixed += 'ui:' + R.ui + ' '; R.ui = null; }
+    if (R.menu && !vis('menu')) { R.menu = null; fixed += 'menu '; } if (R.dlg && !vis('dlg')) { closeDlg(); fixed += 'dlg '; } if (R.catchG && !vis('catch')) { R.catchG = null; fixed += 'catch '; } WD.bad = 0; }
+  if (R.transitioning) { WD.trT += 0.5; if (WD.trT > 45) { R.transitioning = false; $('fade').style.opacity = 0; fixed += 'transition '; WD.trT = 0; } } else WD.trT = 0;
+  if (!R.dlg) for (const n of R.npcs) n.talking = false;
+  if (!R.ui && !R.menu) { const ov = ['panel', 'shop', 'menu', 'wmap'].filter(vis); if (ov.length && !R.dlg) { for (const id of ov) $(id).classList.add('hidden'); fixed += 'orphan:' + ov.join(','); } }
+  if (fixed) { WD.fixes++; clearKeys(); joy.x = joy.y = 0; console.warn('[watchdog] released', fixed); toast('界面卡住了，已自动恢复', 1600); }
+}
+setInterval(() => { try { watchdog(); } catch (e) { console.warn('watchdog', e); } }, 500);
+addEventListener('error', () => setTimeout(() => { try { watchdog(); } catch (e) {} }, 50));
+/* ---- anti-stuck: nudge the player out of collision / dead pockets ---- */
+const roomy = (s, x, y) => canStand(s, x, y, FOOT) && canStand(s, x + 8, y, FOOT) && canStand(s, x - 8, y, FOOT) && canStand(s, x, y + 5, FOOT) && canStand(s, x, y - 5, FOOT);
+function unstick(s, why) { const P = player; try { const m = nearestMain(s, P.x, P.y); if (m && Math.hypot(m.x - P.x, m.y - P.y) < 600) { P.x = m.x; P.y = m.y; P.kx = P.ky = 0; G.stats.unstuck = (G.stats.unstuck || 0) + 1; console.warn('[anti-stuck]', why); return true; } } catch (e) {} for (let r = 6; r < 500; r += 6) { const n = Math.max(12, Math.round(r / 3)); for (let i = 0; i < n; i++) { const a = i / n * 6.283, x = P.x + Math.cos(a) * r, y = P.y + Math.sin(a) * r * 0.7; if (roomy(s, x, y)) { P.x = x; P.y = y; P.kx = P.ky = 0; G.stats.unstuck = (G.stats.unstuck || 0) + 1; console.warn('[anti-stuck]', why, Math.round(x), Math.round(y)); return true; } } } return false; }
+function antiStuck(s, dt, mag) { const P = player; if (!s || R.dying || R.transitioning || busyUI() || R.dlg) { P.stT = 0; P.embT = 0; P.lx = P.x; P.ly = P.y; return; }
+  if (!canStand(s, P.x, P.y, FOOT)) { P.embT = (P.embT || 0) + dt; if (P.embT > 0.5) { unstick(s, 'embedded'); P.embT = 0; } } else P.embT = 0;
+  if (mag > 0.3 && !(P.rollT > 0) && !(P.atkT > 0)) { const d = Math.hypot(P.x - (P.lx === undefined ? P.x : P.lx), P.y - (P.ly === undefined ? P.y : P.ly)); P.stT = d < 0.4 ? (P.stT || 0) + dt : 0; } else P.stT = 0;
+  P.lx = P.x; P.ly = P.y;
+  if (mag > 0.3) { const g = reachGrid(s), c = compNear(g, P.x, P.y, 1); P.pkT = (c >= 0 && c !== g.main) ? (P.pkT || 0) + dt : 0; if (P.pkT > 1.5) { P.pkT = 0; const m = nearestMain(s, P.x, P.y); if (m) { P.x = m.x; P.y = m.y; P.kx = P.ky = 0; G.stats.unstuck = (G.stats.unstuck || 0) + 1; console.warn('[anti-stuck] left sealed pocket'); } } }
+  if (P.stT > 1.2) { P.stT = 0; const st = 16 * AS(); let free = 0; for (let i = 0; i < 8; i++) { const a = i * Math.PI / 4; if (canStand(s, P.x + Math.cos(a) * st, P.y + Math.sin(a) * st * 0.6, FOOT)) free++; } if (free <= 1) unstick(s, 'trapped(free=' + free + ')'); } }
+setTimeout(function pre() { if (R.started && typeof ANIM_ON !== 'undefined') loadShopArt(); else setTimeout(pre, 2000); }, 5000);
+
+on('shClose', 'click', () => closeShop());
+on('shCfOk', 'click', () => { const f = SH.cf; shCfClose(); if (f) { try { f(); } catch (e) { console.error(e); toast('操作失败：' + e.message, 2000, true); shRefresh(); } } });
+on('shCfNo', 'click', () => shCfClose());
+on('shConfirm', 'click', e => { if (e.target.id === 'shConfirm') shCfClose(); });
+
+
+/* ---- walkability: connected-component grid per map (anti-stuck uses it to never leave you in a sealed pocket) ---- */
+const RG = new WeakMap();
+function reachGrid(s) { let g = RG.get(s); if (g && g.mask === s.mask) return g; const C = 8, W = Math.ceil(s.ww / C), H = Math.ceil(s.wh / C), ok = new Uint8Array(W * H), comp = new Int32Array(W * H).fill(-1), q = new Int32Array(W * H), sizes = [];
+  for (let j = 0; j < H; j++) for (let i = 0; i < W; i++) ok[j * W + i] = canStand(s, i * C + C / 2, j * C + C / 2, FOOT) ? 1 : 0;
+  for (let st = 0, nc = 0; st < W * H; st++) { if (!ok[st] || comp[st] >= 0) continue; let h = 0, t = 0, n = 0; q[t++] = st; comp[st] = nc;
+    while (h < t) { const c = q[h++]; n++; const ci = c % W, cj = (c / W) | 0; for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) { const ni = ci + di, nj = cj + dj; if (ni < 0 || nj < 0 || ni >= W || nj >= H) continue; const nn = nj * W + ni; if (ok[nn] && comp[nn] < 0) { comp[nn] = nc; q[t++] = nn; } } }
+    sizes.push(n); nc++; }
+  g = { mask: s.mask, C, W, H, ok, comp, sizes, main: -1 };
+  const sp = s.def.spawns && (s.def.spawns.start || Object.values(s.def.spawns)[0]); if (sp) { const p = P(s, sp); g.main = compNear(g, p.x, p.y, 30); }
+  if (g.main < 0) g.main = sizes.indexOf(Math.max(...sizes)); RG.set(s, g); return g; }
+function compNear(g, x, y, R) { const i0 = Math.floor(x / g.C), j0 = Math.floor(y / g.C); let best = -1, bd = 1e9; for (let dj = -R; dj <= R; dj++) for (let di = -R; di <= R; di++) { const i = i0 + di, j = j0 + dj; if (i < 0 || j < 0 || i >= g.W || j >= g.H) continue; const c = g.comp[j * g.W + i]; if (c < 0) continue; const d = di * di + dj * dj; if (d < bd) { bd = d; best = c; } } return best; }
+function nearestMain(s, x, y) { const g = reachGrid(s), i0 = Math.floor(x / g.C), j0 = Math.floor(y / g.C); for (let r = 0; r < Math.max(g.W, g.H); r++) { let best = null, bd = 1e9;
+    for (let dj = -r; dj <= r; dj++) for (let di = -r; di <= r; di++) { if (Math.max(Math.abs(di), Math.abs(dj)) !== r) continue; const i = i0 + di, j = j0 + dj; if (i < 0 || j < 0 || i >= g.W || j >= g.H) continue; if (g.comp[j * g.W + i] !== g.main) continue; const wx = i * g.C + g.C / 2, wy = j * g.C + g.C / 2, d = (wx - x) ** 2 + (wy - y) ** 2; if (d < bd && roomy(s, wx, wy)) { bd = d; best = { x: wx, y: wy }; } }
+    if (best) return best; } return null; }
+function reachReport(key) { const s = SCN[key], d = s.def, g = reachGrid(s), pts = [];
+  const add = (nm, xy) => { const p = P(s, xy); pts.push({ nm, x: xy[0], y: xy[1], comp: compNear(g, p.x, p.y, 8) }); };
+  for (const n of d.npcs || []) add('npc:' + n.id, [n.x, n.y]); for (const t of d.gather || []) add('gather:' + t.id, [t.x, t.y]); for (const t of d.stations || []) add('station:' + t.id, [t.x, t.y]);
+  for (const e of d.exits || []) { if (e.circle) add('exit:' + e.to, e.circle); if (e.rect) add('exit:' + e.to, [(e.rect[0] + e.rect[2]) / 2, (e.rect[1] + e.rect[3]) / 2]); } if (d.portal) add('portal', d.portal);
+  for (const z of d.zones || []) add('zone@' + z.x + ',' + z.y, [z.x, z.y]); for (const a of d.arenas || []) add('arena:' + a.id, a.c); for (const l of d.landmarks || []) add('landmark:' + l.id, l.c);
+  const pockets = g.sizes.map((n, i) => ({ i, n })).filter(o => o.i !== g.main).sort((a, b) => b.n - a.n);
+  return { key, main: g.main, mainCells: g.sizes[g.main], comps: g.sizes.length, pockets: pockets.slice(0, 8), pocketCells: pockets.reduce((a, o) => a + o.n, 0), bad: pts.filter(p => p.comp !== g.main) }; }
+
+/* ---- v0.4.6 QA helpers ---- */
+function bgDrawable(s) { const b = s && s.bg; if (!b) return false; if (!b.tiled) return true; return !!(b.single || b.low || (b.tiles && b.tiles.length && b.complete) || (b.tiles && b.tiles.length)); }
+let FE = { n: 0, t: 0 };
+function frameErr(e) { FE.n++; const now = performance.now(); if (now - FE.t > 3000) { FE.t = now; console.error('[frame] recovered from error', e); try { if (FE.n > 3) toast('游戏遇到小问题，已自动恢复', 1600, true); } catch (er) {} }
+  try { if (R.ui && !(UI_EL[R.ui] && !$(UI_EL[R.ui]).classList.contains('hidden'))) R.ui = null; } catch (er) {} }
+function sanitizeSave(o) { const d = newGame(), obj = v => v && typeof v === 'object' && !Array.isArray(v), num = (v, def) => (typeof v === 'number' && isFinite(v)) ? v : def;
+  for (const k of ['inv', 'equip', 'bossDone', 'unlocked', 'visited', 'gathered', 'kills', 'stats', 'tips', 'checkpoint', 'q']) if (!obj(o[k])) o[k] = d[k];
+  if (!Array.isArray(o.pets)) o.pets = []; o.pets = o.pets.filter(p => p && MON[p.id]); if (!Array.isArray(o.plots) || o.plots.length !== 4) o.plots = d.plots;
+  for (const k of ['hp', 'food', 'coins', 'lv', 'xp', 'day', 'dayT', 'party', 'dry', 'cooked']) o[k] = num(o[k], d[k]); o.lv = Math.max(1, Math.floor(o.lv)); o.coins = Math.max(0, Math.floor(o.coins));
+  for (const k of Object.keys(o.inv)) if (!ITEMS[k] || !(o.inv[k] > 0)) delete o.inv[k];
+  for (const sl of ['weapon', 'armor', 'ring']) if (o.equip[sl] && !ITEMS[o.equip[sl]]) o.equip[sl] = null; if (o.equip.ring === undefined) o.equip.ring = null;
+  if (o.party >= o.pets.length) o.party = -1; if (!ITEMS[o.stoneSel]) o.stoneSel = 'stone_g'; if (!o.unlocked.home) o.unlocked.home = true;
+  if (!obj(o.enh)) o.enh = {}; if (!obj(o.regKills)) o.regKills = {}; if (o.x != null && !isFinite(o.x)) o.x = o.y = null; return o; }
+function caveVisit(o) { if (G.caveDay === G.day) return openCard('大树洞', '今天已经在树洞里找过东西啦，明天再来看看吧。<br/>树洞最深处被粗藤蔓堵住了……（第三章开放）');
+  G.caveDay = G.day; const pool = [['ore', 1], ['herb', 2], ['stone_g', 1], ['potion', 1], ['whet', 1], ['m_grass_1', 2]], got = [pool[G.day % pool.length], pool[(G.day * 3 + 1) % pool.length]]; const coins = 8 + (G.day * 7) % 15;
+  G.coins += coins; for (const [k, n] of got) give(k, n); sfx.reward(); saveGame(true);
+  openCard('大树洞', '你在树洞深处摸到了一个小布包：<br/><b>' + coins + ' 金币、' + got.map(([k, n]) => ITEMS[k].n + '×' + n).join('、') + '</b><br/>每天都会有小动物把捡到的东西藏在这里，记得常来看看！'); }
 /* dialogue (with optional choices on the last line) */
 function say(name, lines, end, npc, choices) { R.dlg = { name, lines, i: 0, end, npc, choices }; if (npc) npc.talking = true; showDlg(); clearKeys(); sfx.talk(); }
 function showDlg() { const d = R.dlg; $('dlgName').textContent = d.name; $('dlgText').textContent = d.lines[d.i]; $('dlg').classList.remove('hidden');
-  const C = $('dlgChoices'); C.innerHTML = ''; const last = d.i === d.lines.length - 1 && d.choices;
-  if (last) d.choices.forEach((c, i) => { const b = el('button', 'btn sm' + (c.gray ? ' gray' : ''), (i + 1) + '. ' + c.t); b.disabled = !!c.dis; b.onclick = ev => { ev.stopPropagation(); closeDlg(); c.fn && c.fn(); }; C.appendChild(b); });
+  const C = $('dlgChoices'); C.innerHTML = ''; const last = d.i === d.lines.length - 1 && d.choices; if (last) R.chT = performance.now();
+  if (last) d.choices.forEach((c, i) => { const b = el('button', 'btn sm' + (c.gray ? ' gray' : ''), (i + 1) + '. ' + c.t); b.disabled = !!c.dis; b.onclick = ev => { ev.stopPropagation(); if (performance.now() - (R.chT || 0) < 380) return; closeDlg(); c.fn && c.fn(); }; C.appendChild(b); });
   $('dlgNext').style.display = last ? 'none' : ''; }
 function advanceDlg() { const d = R.dlg; if (!d) return; if (d.choices && d.i === d.lines.length - 1) return; d.i++; if (d.i >= d.lines.length) endDlg(); else { sfx.talk(); showDlg(); } }
 function endDlg() { const d = R.dlg; if (!d) return; closeDlg(); if (d.end) d.end(); }
@@ -584,7 +859,8 @@ function go(key, spawnKey, after, delay) {
   if (R.transitioning) return; R.transitioning = true; sfx.whoosh(); closeMenu(); closeCard(); closeDlg();
   const f = $('fade'); f.style.opacity = 1; const t0 = performance.now();
   const mp = monsReady(SCN[key] && SCN[key].def.region); let mpDone = false; mp.then(() => mpDone = true); setTimeout(() => { if (!mpDone) toast('正在加载该区域的怪物…', 2500); }, 1200);
-  Promise.all([ensureBg(key).catch(e => toast('加载失败：' + e.message, 3000, true)), mp]).then(() => {
+  Promise.all([ensureBg(key).then(() => true, e => e), mp]).then(([bgRes]) => {
+    if (bgRes !== true && !bgDrawable(SCN[key])) { f.style.opacity = 0; R.transitioning = false; openMenu('地图加载失败', '网络不太好，「' + (SCN[key].def.title || key) + '」的地图没下载下来。你还在原地，可以重试。', [{ label: '重试', fn: () => { bgState[key] = null; s_reset(key); go(key, spawnKey, after, delay); } }, { label: '先留在这里', gray: true, fn: () => {} }]); return; }
     setTimeout(() => { setScene(key, spawnKey); if (after) after(); saveGame(true); setTimeout(() => { f.style.opacity = 0; R.transitioning = false; }, 150); }, Math.max(0, (delay || 480) - (performance.now() - t0)));
   });
 }
@@ -637,8 +913,8 @@ function gathVisible(g) { return G.gathered[g.id] !== G.day; }
 function candidates() {
   const out = [], s = sc(), A = AS(), px = player.x, py = player.y, dd = (o) => Math.hypot(o.x - px, (o.y - py) * 1.25);
   for (const m of R.mons) if (!m.dead && capturable(m)) { const d = dd(m); if (d < 140 * A) out.push({ d: d - 60, kind: 'capture', o: m, label: '捕捉 ' + m.d.n + '（扔捕捉石）' }); }
-  for (const g of R.gath) if (gathVisible(g)) { const d = dd(g); if (d < 85 * A) out.push({ d: d - 30, kind: 'gather', o: g, label: '拾取 ' + ITEMS[g.item].n + (g.n > 1 ? '×' + g.n : '') }); }
-  for (const n of R.npcs) { const d = dd(n); if (d < 115 * A) out.push({ d, kind: 'npc', o: n, label: '和' + n.name + '说话' }); }
+  for (const g of R.gath) if (gathVisible(g)) { const d = dd(g); if (d < 85 * A) out.push({ d: d - 5, kind: 'gather', o: g, label: '拾取 ' + ITEMS[g.item].n + (g.n > 1 ? '×' + g.n : '') }); }
+  for (const n of R.npcs) { const d = dd(n); if (d < 115 * A) out.push({ d: d - 25, kind: 'npc', o: n, label: '和' + n.name + '说话' }); }
   for (const e of R.extras) { if (e.kind === 'arena') continue; const d = dd(e); const r = e.kind === 'station' ? (e.r * s.k) : e.kind === 'plot' ? 70 : e.kind === 'portal' ? 130 * A : e.kind === 'door' ? 70 : 95;
     if (d < r) out.push({ d, kind: e.kind, o: e, label: e.kind === 'plot' ? plotLabel(e.i) : e.kind === 'portal' ? '启程石台 · 打开世界地图' : e.kind === 'door' ? e.label : e.name }); }
   for (const l of s.def.landmarks || []) { const c = P(s, l.c); const d = Math.hypot(c.x - px, c.y - py); if (d < l.r * s.k) out.push({ d: d + 40, kind: 'landmark', o: l, label: '查看「' + l.title + '」' }); }
@@ -652,7 +928,7 @@ function interact() {
   if (c.kind === 'capture') return catchStart(o);
   if (c.kind === 'gather') return collect(o);
   if (c.kind === 'npc') return talk(o);
-  if (c.kind === 'landmark') return openCard(o.title, o.body);
+  if (c.kind === 'landmark') return o.id === 'cave' ? caveVisit(o) : openCard(o.title, o.body);
   if (c.kind === 'plot') return plotAct(o.i);
   if (c.kind === 'portal') { if (R.fight) return; return toggleMap(true); }
   if (c.kind === 'door') return go(o.to, o.at);
@@ -696,16 +972,16 @@ function talk(n) {
   }
   if (n.id === 'chief') {
     if (q.q2 === 'none') return say(n.name, ['欢迎来到风车小镇！小花托人捎信说你很能干。', '每座浮空岛的山顶都住着一只大BOSS，它们一闹，岛上的怪物就躁动不安。', '能帮我打败其中 3 只吗？我会为你打开去丛林、冰雪山和火山的航线。'], null, n,
-      [{ t: '我接受！', fn: () => { q.q2 = 'active'; G.unlocked.jungle = G.unlocked.snow = G.unlocked.lava = true; toast('接到委托：浮岛的守护者 · 解锁丛林 / 冰雪山 / 火山', 3200); sfx.reward(); saveGame(true); } }, { t: '那些BOSS有多强？', fn: () => say(n.name, ['草原的大地鼹王最温和，火山的火山龙龟最凶。', '每片区域半山腰还有一只小BOSS守着，先打它练练手。', '红色圆圈是攻击预警，看到就赶紧翻滚（K / Shift）躲开！'], () => talk(n), n) }, { t: '以后再说', gray: true }]);
+      [{ t: '我接受！', fn: () => { q.q2 = 'active'; G.unlocked.jungle = G.unlocked.snow = G.unlocked.lava = true; toast('接到委托：浮岛的守护者 · 解锁丛林 / 冰雪山 / 火山', 3200); sfx.reward(); saveGame(true); } }, { t: '那些BOSS有多强？', fn: () => say(n.name, ['草原的大地鼹王最温和，火山的火山龙龟最凶。', '每片区域半山腰还有一只小BOSS守着，先打它练练手。', '红色圆圈是攻击预警，看到就赶紧翻滚（K / Shift）躲开！'], () => talk(n), n) }, { t: '查看委托板', fn: () => openShop('chief', 'quest') }, { t: '以后再说', gray: true }]);
     if (q.q2 === 'active') { if (bigDone() >= 3) return say(n.name, ['三座浮岛都恢复了平静……你做到了！', '从今天起，你就是浮空群岛认证的小冒险家！'], () => { q.q2 = 'done'; reward(200, [['stone_r', 1], ['bigpotion', 2]], '委托完成！获得 200 金币、红宝捕捉石', n.x, n.y); setTimeout(chapterDone, 1400); }, n);
-      return say(n.name, ['已经打败 ' + bigDone() + '/3 只大BOSS。', '记得在旅店休息，在商人那里换更好的装备。'], null, n); }
-    return say(n.name, ['沙漠、精灵森林和沼泽的航线，过一阵子就能开通了。'], null, n);
+      return say(n.name, ['已经打败 ' + bigDone() + '/3 只大BOSS。', '记得在旅店休息，去铁匠老锤那里换更好的装备。', '镇上每天也有悬赏，赚点金币吧！'], null, n, [{ t: '查看委托板', fn: () => openShop('chief', 'quest') }, { t: '每日悬赏', fn: () => openShop('chief', 'bounty') }, { t: '再见', gray: true }]); }
+    return say(n.name, ['沙漠、精灵森林和沼泽的航线，过一阵子就能开通了。', '这段时间镇上的悬赏还很多，帮帮忙吧！'], null, n, [{ t: '每日悬赏', fn: () => openShop('chief', 'bounty') }, { t: '查看委托板', fn: () => openShop('chief', 'quest') }, { t: '再见', gray: true }]);
   }
-  if (n.id === 'merchant') return say(n.name, ['捕捉石、药水、装备……需要什么尽管挑！'], null, n, [{ t: '看看商品', fn: () => openPanel('shop', 'buy', n) }, { t: '出售素材', fn: () => openPanel('shop', 'sell', n) }, { t: '合成捕捉石', fn: () => openPanel('shop', 'craft', n) }, { t: '再见', gray: true }]);
-  if (n.id === 'blacksmith') return say(n.name, ['叮——当！想要更结实的手杖和护甲？', '打怪掉的素材也可以卖给我换金币。'], null, n, [{ t: '看看装备', fn: () => openPanel('shop', 'buy', n) }, { t: '出售素材', fn: () => openPanel('shop', 'sell', n) }, { t: '合成捕捉石', fn: () => openPanel('shop', 'craft', n) }, { t: '再见', gray: true }]);
-  if (n.id === 'innkeeper') return say('旅店老板娘', ['欢迎光临「风车旅店」！住一晚只要 10 金币，还能把这里设为复活点。'], null, n, [
+  if (n.id === 'merchant') return say(n.name, ['捕捉石、药水、种子、头灯……需要什么尽管挑！', '用不上的素材和装备也可以卖给我换金币。'], null, n, [{ t: '看看商品', fn: () => openShop('merchant', 'buy') }, { t: '出售物品', fn: () => openShop('merchant', 'sell') }, { t: '合成捕捉石', fn: () => openShop('merchant', 'craft') }, { t: '再见', gray: true }]);
+  if (n.id === 'blacksmith') return say(n.name, ['叮——当！老锤的铁匠铺：刀剑、弓箭、服装、戒指应有尽有。', '打怪掉的素材、用不上的装备也可以卖给我。带上铁矿石，还能帮你锻造和强化！'], null, n, [{ t: '查看装备图鉴', fn: () => openShop('blacksmith', 'view') }, { t: '购买', fn: () => openShop('blacksmith', 'buy') }, { t: '出售', fn: () => openShop('blacksmith', 'sell') }, { t: '锻造 / 强化', fn: () => openShop('blacksmith', 'forge') }, { t: '再见', gray: true }]);
+  if (n.id === 'innkeeper') return say('旅店老板娘', ['欢迎光临「风车旅店」！住一晚只要 10 金币，还能把这里设为复活点。', '门口的小摊也是我开的：衣服、戒指、热乎乎的饭团都有哦。'], null, n, [
     { t: '住一晚（10 金币）', dis: G.coins < 10, fn: () => { G.coins -= 10; G.checkpoint = { scene: 'town', at: [600, 640], name: '风车旅店' }; restNight('在风车旅店睡了个好觉！复活点已设为旅店'); } },
-    { t: '只把复活点设在这里', fn: () => { G.checkpoint = { scene: 'town', at: [600, 640], name: '风车旅店' }; toast('复活点已设为风车旅店', 1600); } }, { t: '不用了', gray: true }]);
+    { t: '只把复活点设在这里', fn: () => { G.checkpoint = { scene: 'town', at: [600, 640], name: '风车旅店' }; toast('复活点已设为风车旅店', 1600); } }, { t: '看看小摊（服装 / 戒指 / 吃的）', fn: () => openShop('innkeeper', 'buy') }, { t: '出售物品', fn: () => openShop('innkeeper', 'sell') }, { t: '不用了', gray: true }]);
   if (n.id === 'explorer') {
     if (q.qj === 'none') return say(n.name, ['嘘——别吓跑甲虫！我在做丛林甲虫标本。', '能帮我收集 3 个甲虫壳吗？叶背小甲虫成群出没。'], null, n, [{ t: '好的', fn: () => { q.qj = 'active'; toast('接到委托：甲虫壳标本', 2400); saveGame(true); } }, { t: '以后吧', gray: true }]);
     if (q.qj === 'active' && has('m_jungle_1', 3)) return say(n.name, ['完美的甲虫壳！这些是谢礼。'], () => { take('m_jungle_1', 3); q.qj = 'done'; reward(40, [['potion', 2], ['stone_b', 2]], '委托完成！获得药水×2、蓝宝捕捉石×2', n.x, n.y); }, n);
@@ -794,11 +1070,15 @@ function catchEnd(ok, quiet) {
     if (m.boss && R.fight) endFight(true, true); saveGame(true); }
   else { m.hp = Math.min(m.max, m.hp + m.max * 0.08); m.flash = 0.3; sfx.fail(); toast(m.d.n + ' 挣脱了！再试一次', 1800, true); }
 }
-function chapterDone() {
-  G.chapter = true; R.ui = 'chapter'; clearKeys();
-  $('chapStats').innerHTML = '用了 ' + G.day + ' 天　·　等级 Lv' + G.lv + '　·　金币 ' + G.coins + '<br>击败怪物 ' + G.stats.kills + ' 只　·　捕捉伙伴 ' + G.stats.caught + ' 只　·　晕倒 ' + G.stats.faint + ' 次<br>下一章：沙漠之国 · 精灵森林 · 迷雾沼泽（开发中）';
-  $('chapter').classList.remove('hidden'); sfx.win(); saveGame(true);
+function chapterShow() {
+  G.chapter = true;
+  $('chapStats').innerHTML = '用了 ' + G.day + ' 天　·　等级 Lv' + G.lv + '　·　金币 ' + G.coins + '<br/>击败怪物 ' + G.stats.kills + ' 只　·　捕捉伙伴 ' + G.stats.caught + ' 只　·　晕倒 ' + G.stats.faint + ' 次<br/>下一章：沙漠之国 · 精灵森林 · 迷雾沼泽（开发中）';
+  R.ui = 'chapter'; clearKeys(); $('chapter').classList.remove('hidden'); try { sfx.win(); } catch (e) {} try { saveGame(true); } catch (e) {}
 }
+function chapterDone() { if (R.chapQ || R.ui === 'chapter') return; R.chapQ = performance.now(); }
+function chapterTick() { if (!R.chapQ || !R.started) return; if (performance.now() - R.chapQ < 1200) return; if (R.ui || R.menu || R.dlg || R.catchG || R.transitioning || R.fight || R.dying) return;
+  R.chapQ = 0; try { chapterShow(); } catch (e) { console.warn('chapter', e); R.ui = null; $('chapter').classList.add('hidden'); } }
+setInterval(() => { try { chapterTick(); } catch (e) { R.chapQ = 0; } }, 250);
 
 /* ================= combat ================= */
 function faceFromDir() { const ix = player.dirx, iy = player.diry; if (Math.abs(iy) > Math.abs(ix) * 1.05) { player.face = iy < 0 ? 'back' : 'front'; player.flip = false; } else { player.face = 'side'; player.flip = ix > 0; } }
@@ -811,16 +1091,16 @@ function attack() {
 const THROW_T = 0.4, THROW_REL = 2 / 15;
 function aimTarget() { // auto-aim: nearest monster roughly in the facing direction
   const A = AS(), fa = Math.atan2(player.diry, player.dirx); let best = null, bs = 1e9;
-  for (const m of R.mons) { if (m.dead) continue; const dx = m.x - player.x, dy = (m.y - player.y) * 1.15, d = Math.hypot(dx, dy); if (d > 400 * A) continue;
+  for (const m of R.mons) { if (m.dead) continue; const dx = m.x - player.x, dy = (m.y - player.y) * 1.15, d = Math.hypot(dx, dy); if (d > 400 * A * rangeMul()) continue;
     let da = Math.abs(Math.atan2(dy, dx) - fa); if (da > Math.PI) da = 6.283 - da; if (da > 1.05 && d > 150 * A) continue;
     const sc = d * (1 + da * 0.9) + (m.st === 'disguise' ? 400 * A : 0); if (sc < bs) { bs = sc; best = m; } }
   return best; }
 function throwPebble() {
   const A = AS(), a = ANIM_ON && AT.player; let sx = player.x, sy = player.y - 62 * A;
   if (a) { const k = 112 * A / a.refH, rp = a['rel_' + player.face]; if (rp) { sx = player.x + (rp[0] - a.px) * k * (player.flip ? -1 : 1); sy = player.y + 3 + (rp[1] - a.py) * k; } }
-  const m = player.target && !player.target.dead ? player.target : null, range = 400 * A, sp = 640 * A;
+  const m = player.target && !player.target.dead ? player.target : null, range = 400 * A * rangeMul(), bow = wType() === 'bow', sp = 640 * A * (bow ? 1.35 : 1);
   const tx = m ? m.x : sx + player.dirx * range * 0.75, ty = m ? m.y - m.d.h * A * 0.4 : sy + player.diry * range * 0.75;
-  R.pebbles.push({ x: sx, y: sy, sx, sy, m, tx, ty, t: 0, dist: 0, max: range, sp, rot: 0, est: Math.max(0.12, Math.hypot(tx - sx, ty - sy) / sp) }); sfx.throwS();
+  R.pebbles.push({ x: sx, y: sy, sx, sy, m, tx, ty, t: 0, dist: 0, max: range, sp, rot: 0, arrow: bow, col: G.equip.weapon && ITEMS[G.equip.weapon] && ITEMS[G.equip.weapon].r ? rarCol(G.equip.weapon) : null, ang: Math.atan2(ty - sy, tx - sx), est: Math.max(0.12, Math.hypot(tx - sx, ty - sy) / sp) }); sfx.throwS();
 }
 function pebblePuff(x, y) { particles.push({ k: 'puff', x, y, life: 0, max: 0.22 }); }
 function updatePebbles(dt) {
@@ -828,9 +1108,9 @@ function updatePebbles(dt) {
   for (const p of R.pebbles) { if (p.done) continue; p.t += dt; p.rot += dt * 14;
     if (p.m && p.m.dead) p.m = null; if (p.m) { p.tx = p.m.x; p.ty = p.m.y - p.m.d.h * A * 0.4; }
     const dx = p.tx - p.x, dy = p.ty - p.y, d = Math.hypot(dx, dy) || 1, st = Math.min(d, p.sp * dt);
-    p.x += dx / d * st; p.y += dy / d * st; p.dist += p.sp * dt;
+    p.x += dx / d * st; p.y += dy / d * st; if (d > 2) p.ang = Math.atan2(dy, dx); p.dist += p.sp * dt;
     let hit = null; for (const m of R.mons) { if (m.dead) continue; const mh = m.d.h * A, cy = m.y - mh * 0.4; if (Math.hypot(p.x - m.x, (p.y - cy) * 1.1) < mh * 0.36 + 12 * A) { hit = m; break; } }
-    if (hit) { const nx = hit.x - p.sx, ny = hit.y - p.sy, nd = Math.hypot(nx, ny) || 1; damageMon(hit, atkPow() * rnd(0.85, 1.15), Math.random() < 0.1, nx / nd, ny / nd); pebblePuff(p.x, p.y); p.done = true; }
+    if (hit) { const nx = hit.x - p.sx, ny = hit.y - p.sy, nd = Math.hypot(nx, ny) || 1; damageMon(hit, atkPow() * rnd(0.85, 1.15), Math.random() < critC(), nx / nd, ny / nd); pebblePuff(p.x, p.y); p.done = true; }
     else if (p.dist >= p.max || (!p.m && d < 4)) { pebblePuff(p.x, p.y); p.done = true; } }
   R.pebbles = R.pebbles.filter(p => !p.done);
 }
@@ -838,6 +1118,8 @@ function drawPebbles() {
   const A = AS(), a = ANIM_ON && AT.proj, k = 112 * A / 250;
   for (const p of R.pebbles) { const u = Math.min(1, p.t / p.est), y = p.y - Math.sin(u * Math.PI) * 20 * A;
     ctx.save(); ctx.fillStyle = 'rgba(30,40,10,0.22)'; ctx.beginPath(); ctx.ellipse(p.x, p.y + 30 * A, 6 * A, 2.5 * A, 0, 0, 7); ctx.fill(); ctx.restore();
+    if (p.arrow) { drawArrow(p.x, p.y - Math.sin(u * Math.PI) * 8 * A, p.ang || 0, A, p.col || '#e8e0c8'); continue; }
+    if (p.col) { ctx.save(); ctx.globalAlpha = 0.4; ctx.fillStyle = p.col; ctx.beginPath(); ctx.arc(p.x, y, 12 * A, 0, 7); ctx.fill(); ctx.restore(); }
     if (a && a.pebble) { const r = a.pebble[Math.floor(p.t * 18) % a.pebble.length]; ctx.save(); ctx.translate(p.x, y); ctx.drawImage(a.img, r[0], r[1], r[2], r[3], -r[2] * k / 2, -r[3] * k / 2, r[2] * k, r[3] * k); ctx.restore(); }
     else { ctx.save(); ctx.fillStyle = '#a9a294'; ctx.strokeStyle = OUT; ctx.lineWidth = 2.5; ctx.beginPath(); ctx.ellipse(p.x, y, 7 * A, 6 * A, p.rot, 0, 7); ctx.fill(); ctx.stroke(); ctx.restore(); } }
 }
@@ -851,7 +1133,7 @@ function swingHits() {
   const A = AS(), cx = player.x, cy = player.y - 36 * A, reach = 118 * A, fa = Math.atan2(player.diry, player.dirx);
   for (const m of R.mons) { if (m.dead || player.hitList.has(m)) continue; const mh = m.d.h * A, my = m.y - mh * 0.35, dx = m.x - cx, dy = (my - cy) * 1.15, d = Math.hypot(dx, dy), rad = mh * 0.32;
     if (d - rad > reach) continue; let da = Math.abs(Math.atan2(dy, dx) - fa); if (da > Math.PI) da = 6.283 - da; if (da > 1.25 && d > rad + 20) continue;
-    player.hitList.add(m); damageMon(m, atkPow() * rnd(0.85, 1.15), Math.random() < 0.1, dx / (d || 1), dy / (d || 1)); }
+    player.hitList.add(m); damageMon(m, atkPow() * rnd(0.85, 1.15), Math.random() < critC(), dx / (d || 1), dy / (d || 1)); }
 }
 function damageMon(m, dmg, crit, nx, ny, quiet) {
   if (m.dead) return; R.combatT = 5;
@@ -890,7 +1172,7 @@ function killMon(m) {
   const drops = []; const L = m.d.lv, role = m.d.role;
   if (Math.random() < (m.boss ? 1 : 0.7)) drops.push([m.d.drop, m.d.role === 'big' ? 3 : m.boss ? 2 : 1]);
   const chance = (k, p) => { if (Math.random() < p) drops.push([k, 1]); };
-  const sd = rollStoneDrops(m); for (const d of sd) drops.push(d);
+  const sd = rollStoneDrops(m); for (const d of sd) drops.push(d); oreDrops(m, drops);
   if (role === 'big') drops.push(['bigpotion', 1]); else if (role === 'mini') drops.push(['potion', 1]); else chance('potion', 0.04);
   for (const [k, n] of drops) give(k, n);
   stoneToast(sd);
@@ -1037,7 +1319,8 @@ function update(dt) {
   R.time += dt; if (R.cooldown > 0) R.cooldown -= dt; if (R.flash > 0) R.flash -= dt; if (R.shake > 0) R.shake = Math.max(0, R.shake - dt * 30); if (R.combatT > 0) R.combatT -= dt;
   if (R.hitstop > 0) { R.hitstop -= dt; return; }
   const s = sc(); if (!s) return; const A = s.A, busy = !!(R.ui || R.menu || R.dlg || R.catchG || R.transitioning);
-  if (!busy) { updateDay(dt); updateSurvival(dt); }
+  const bgOK = bgDrawable(s);
+  if (!busy && bgOK) { updateDay(dt); updateSurvival(dt); }
   if (R.catchG && R.catchG.stage === 'aim') { const g = R.catchG; g.pos += g.dir * g.speed * dt; if (g.pos > 1) { g.pos = 1; g.dir = -1; } if (g.pos < 0) { g.pos = 0; g.dir = 1; } $('cptr').style.left = (g.pos * 100) + '%'; }
   if (R.catchG) R.catchG.lock -= dt;
   player.atkCd -= dt; player.rollCd -= dt; player.inv -= dt;
@@ -1047,7 +1330,7 @@ function update(dt) {
   if (player.rollT > 0 && !busy) {
     player.rollT -= dt; const v = 265 * A * 2.4 * dt; slideMove(s, player, player.rdx * v, player.rdy * v); player.moving = true; player.t += dt * 2;
   } else {
-    const speed = 265 * A * (player.atkT > 0 ? 0.35 : 1); player.moving = mag > 0.05 && !busy;
+    const speed = 265 * A * spdMul() * (player.atkT > 0 ? 0.35 : 1); player.moving = mag > 0.05 && !busy;
     if (player.moving) {
       const dx = ix * speed * dt, dy = iy * speed * dt;
       slideMove(s, player, dx, dy);
@@ -1059,6 +1342,7 @@ function update(dt) {
   if (player.atkT > 0) player.atkT -= dt;
   if (player.throwT > 0) { player.throwT -= dt; if (!player.thrown && THROW_T - player.throwT >= THROW_REL) { player.thrown = true; throwPebble(); } if (player.rollT > 0) { player.throwT = 0; player.thrown = true; } }
   updatePebbles(dt);
+  antiStuck(s, dt, mag);
   // companion pet
   const tx = player.x - player.dirx * 60 * A, ty = player.y - player.diry * 34 * A + 6, dxp = tx - pet.x, dyp = ty - pet.y, dp = Math.hypot(dxp, dyp), pdist = Math.hypot(player.x - pet.x, player.y - pet.y);
   if (pdist > 600) { pet.x = player.x; pet.y = player.y; }
@@ -1067,7 +1351,7 @@ function update(dt) {
   if (dp > 14 && !(pet.sleeping && !player.moving) && !(pet.atkT > 0 && G.party < 0)) { const r = moveToward(s, pet, tx, ty, Math.min(320 * A, 60 + dp * 3.2), dt, PFOOT); if (r === 'moved') { pet.moving = true; if (Math.abs(dxp) > 3) pet.flip = dxp < 0; } else if (r === 'blocked' && dp > 180) { pet.x = player.x; pet.y = player.y; } }
   if (pet.moving) { pet.ph += dt * 13; if (pet.sleeping) { pet.sleeping = false; pet.wake = 0.5; } } else pet.ph += dt * 1.8;
   if (pet.wake > 0) pet.wake -= dt; if (!pet.moving && R.idleT > 5 && pdist < 160 && R.combatT <= 0) pet.sleeping = true; if (player.moving) pet.sleeping = false;
-  if (!busy) {
+  if (!busy && bgOK) {
     updateCompanion(s, dt);
     for (const m of R.mons) updateMon(s, m, dt);
     R.mons = R.mons.filter(m => !(m.dead && m.respawnT > 1e8 && !m.boss) || m === (R.fight && R.fight.boss));
@@ -1098,7 +1382,7 @@ function updateHUD(busy) {
   $('hpF').style.width = (G.hp / mh * 100) + '%'; $('fdF').style.width = G.food + '%'; $('hpN').textContent = Math.ceil(G.hp); $('fdN').textContent = Math.ceil(G.food); $('coinN').textContent = G.coins;
   $('lvN').textContent = 'Lv' + G.lv; const xp = G.xp / xpNeed(G.lv); $('xpF').style.width = (xp * 100) + '%'; $('xpN').textContent = Math.floor(xp * 100) + '%';
   $('stats').classList.toggle('low', G.hp < mh * 0.3 || G.food < 15);
-  $('gear').textContent = (ITEMS[G.equip.weapon] ? '⚔' + ITEMS[G.equip.weapon].atk : '') + (G.equip.armor ? ' 🛡' + ITEMS[G.equip.armor].def : '');
+  $('gear').textContent = '⚔' + Math.round(atkPow()) + (defPow() ? ' 🛡' + defPow() : '') + (wType() === 'bow' ? ' 🏹' : '');
   $('questText').textContent = objective(); updateQuick();
   if (R.fight) $('bossF').style.width = Math.max(0, R.fight.boss.hp / R.fight.boss.max * 100) + '%';
   const p = phase(); $('dot').style.left = (p * 100) + '%'; $('fill').style.width = (p * 100) + '%'; $('dot').style.background = p < 0.6 ? '#fff3a0' : p < 0.75 ? '#ffb04a' : '#c9d4ff'; $('dayN').textContent = '第' + G.day + '天';
@@ -1367,21 +1651,25 @@ function render() {
 
 /* ================= loop & boot ================= */
 const STEP = 1 / 60; let last = 0, acc = 0;
-function frame(t) { let dt = (t - last) / 1000; last = t; if (!(dt > 0)) dt = STEP; dt = Math.min(dt, 0.25); acc += dt; let n = 0; while (acc >= STEP && n < 8) { if (R.started) update(STEP); acc -= STEP; n++; } if (n >= 8) acc = 0; render(); requestAnimationFrame(frame); }
+function frame(t) { let dt = (t - last) / 1000; last = t; if (!(dt > 0)) dt = STEP; dt = Math.min(dt, 0.25); acc += dt; let n = 0; try { while (acc >= STEP && n < 8) { if (R.started) update(STEP); acc -= STEP; n++; } if (n >= 8) acc = 0; render(); } catch (e) { acc = 0; frameErr(e); } requestAnimationFrame(frame); }
 async function start(fresh) {
+  if (R.started || R.booting || !Object.keys(SCN).length) return; R.booting = true;
+  try {
   audioInit(); document.body.classList.add('playing'); G = fresh ? newGame() : (loadSave() || newGame()); G.qc = G.qc || {}; R.started = true; $('title').classList.add('hidden'); closeSettings();
   if (!SCN[G.scene]) G.scene = 'home'; const s = SCN[G.scene]; await Promise.all([ensureBg(G.scene), monsReady(s.def.region)]);
   setScene(G.scene, 'start', G.x != null ? { x: G.x * s.k, y: G.y * s.k } : null); R.duskShown = phase() >= 0.66;
   if (fresh) { saveGame(true); setTimeout(() => toast('欢迎回家！走出南边的拱门，去草原找小花吧', 3000), 500); } else toast('继续冒险 · 第 ' + G.day + ' 天', 2000);
+  } catch (e) { console.error(e); R.started = false; document.body.classList.remove('playing'); $('title').classList.remove('hidden'); const el = $('loadMsg'); el.textContent = '进入游戏失败：' + e.message + ' '; const b = document.createElement('button'); b.className = 'btn sm'; b.textContent = '点此重试'; b.onclick = () => { el.textContent = ''; start(fresh); }; el.appendChild(b); }
+  finally { R.booting = false; }
 }
-on('contBtn', 'click', () => start(false)); on('newBtn', 'click', () => start(true));
+on('contBtn', 'click', () => start(false)); on('newBtn', 'click', () => start(true)); $('newBtn').disabled = true; $('contBtn').disabled = true;
 loadAll().then(() => {
-  $('coinIc').src = iconCanvas('coin', 22).toDataURL(); $('loadMsg').textContent = '';
+  $('coinIc').src = iconCanvas('coin', 22).toDataURL(); $('loadMsg').textContent = ''; $('newBtn').disabled = false;
   $('contBtn').disabled = !loadSave(); if (!loadSave()) $('contBtn').textContent = '继续（无存档）';
   if (Q.get('autostart') === '1') start(Q.get('continue') !== '1');
   requestAnimationFrame(frame);
   window.game = { get G() { return G; }, get anim() { return { on: ANIM_ON, at: Object.keys(AT) }; }, R, player, pet, cam, SCN, ITEMS, MON, setScene, go, ensureBg, interact, candidates, talk, collect, catchStart, catchTry, catchEnd, catchSelect, eat, quickEat, quickPotion, cycleStone, faint, saveGame, loadSave, start,
-    phase, advanceDlg, endDlg, openPanel, closePanel, renderPanel, toggleMap, cottageMenu, penMenu, plotAct, closeMenu, closeCard, chapterDone, give, attack, roll, damageMon, killMon, startFight, endFight, gainXp, update, render,
-    walkable: (x, y) => walkable(sc(), x, y), canStand: (x, y) => canStand(sc(), x, y, FOOT), objective, questList };
+    phase, advanceDlg, endDlg, openPanel, closePanel, renderPanel, toggleMap, cottageMenu, penMenu, plotAct, closeMenu, closeCard, chapterDone, chapterShow, chapterTick, give, attack, roll, damageMon, killMon, startFight, endFight, gainXp, update, render,
+    walkable: (x, y) => walkable(sc(), x, y), openShop, closeShop, SH, WD, SA, watchdog, unstick, antiStuck, reachReport, slideTest: (dx, dy) => slideMove(sc(), player, dx, dy), eqSum, critC, spdMul, rangeMul, wType, bounties, loadShopArt, equipItem, atkPow: () => atkPow(), defPow: () => defPow(), maxHp: () => maxHp(), canStand: (x, y) => canStand(sc(), x, y, FOOT), objective, questList };
 }).catch(e => { BOOT.on = false; const el = $('loadMsg'); el.textContent = '加载失败：' + e.message + ' '; const b = document.createElement('button'); b.className = 'btn sm'; b.textContent = '点此重试'; b.onclick = () => location.reload(); el.appendChild(b); console.error(e); });
 })();
