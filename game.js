@@ -31,23 +31,57 @@ const B64MODE = /\.xhtml($|[?#])/i.test(location.pathname) || /[?&]b64=1/.test(l
 const b64cache = {};
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const assetFail = {}; // src -> last error
+// ---- China-friendly asset loading: mirror hosts, limited concurrency, stall (not total) timeout, boot progress ----
+const BOOT = { on: true, total: 0, done: 0, bytes: 0 };
+function bootMsg() { if (!BOOT.on) return; const el = document.getElementById('loadMsg'); if (!el) return; const p = BOOT.total ? Math.min(99, Math.floor(BOOT.done / BOOT.total * 100)) : 0; el.textContent = '加载中… ' + p + '%（已下载 ' + (BOOT.bytes / 1048576).toFixed(1) + ' MB）'; }
+const JSD = /^\/gh\//.test(location.pathname);
+const MIRROR_DEFAULT = ['testingcf.jsdelivr.net', 'gcore.jsdelivr.net', 'cdn.jsdelivr.net', 'jsd.onmicrosoft.cn', 'fastly.jsdelivr.net'];
+let HOSTS = JSD ? [location.host].concat(MIRROR_DEFAULT.filter(h => h !== location.host)) : [location.host];
+let hostsReady = null;
+function rankHosts() { // race a tiny file on every mirror, fastest first
+  if (hostsReady) return hostsReady;
+  if (!JSD) return hostsReady = Promise.resolve(HOSTS);
+  const t0 = performance.now(), times = {};
+  const probes = HOSTS.map(h => { const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null; const tm = setTimeout(() => ctl && ctl.abort(), 6000);
+    return fetch(mirrorURL('data.js', h), ctl ? { signal: ctl.signal } : undefined).then(r => r.ok ? r.text() : Promise.reject(0)).then(t => { if (t.length > 100) times[h] = performance.now() - t0; }).catch(() => {}).finally(() => clearTimeout(tm)); });
+  return hostsReady = Promise.race([Promise.all(probes), sleep(6500)]).then(() => { const ok = HOSTS.filter(h => times[h] != null).sort((a, b) => times[a] - times[b]); HOSTS = ok.concat(HOSTS.filter(h => times[h] == null)); window.ASSET_HOSTS = HOSTS.slice(); return HOSTS; });
+}
+function mirrorURL(src, host) { const u = new URL(src, location.href); if (host) u.host = host; return u.href; }
+let active = 0; const waiters = [];
+async function slot() { if (active >= 6) await new Promise(r => waiters.push(r)); active++; }
+function unslot() { active--; const w = waiters.shift(); if (w) w(); }
+async function fetchText(url) { // abort only when the download stalls for 20s (slow but moving downloads are fine), hard cap 3 min
+  const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null; let stall = null;
+  const kick = () => { if (!ctl) return; clearTimeout(stall); stall = setTimeout(() => ctl.abort(), 20000); };
+  const hard = ctl ? setTimeout(() => ctl.abort(), 180000) : null;
+  try {
+    kick();
+    const r = await fetch(url, ctl ? { signal: ctl.signal } : undefined);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    if (!r.body || !r.body.getReader || typeof TextDecoder === 'undefined') { const t = await r.text(); BOOT.bytes += t.length; return t; }
+    const rd = r.body.getReader(), dec = new TextDecoder(); let out = '';
+    for (;;) { const { done, value } = await rd.read(); if (done) break; kick(); BOOT.bytes += value.length; out += dec.decode(value, { stream: true }); bootMsg(); }
+    return out + dec.decode();
+  } finally { clearTimeout(stall); if (hard) clearTimeout(hard); }
+}
 async function fetchB64(src, tries) {
-  tries = tries || 4; let lastErr;
-  for (let i = 0; i < tries; i++) {
-    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = ctl ? setTimeout(() => ctl.abort(), 25000) : null;
-    try {
-      const r = await fetch(src + '.b64' + (i ? '?r=' + i : ''), ctl ? { signal: ctl.signal, cache: i ? 'reload' : 'default' } : undefined);
-      if (!r.ok) throw new Error('HTTP ' + r.status);
-      const t = (await r.text()).trim();
-      if (t.length < 16 || !/^[A-Za-z0-9+/=]+$/.test(t.slice(0, 64))) throw new Error('内容异常');
-      const bin = atob(t), u = new Uint8Array(bin.length); for (let j = 0; j < bin.length; j++) u[j] = bin.charCodeAt(j);
-      // verify the image actually decodes (catches truncated downloads)
-      if (timer) clearTimeout(timer);
-      return u;
-    } catch (e) { lastErr = e; if (timer) clearTimeout(timer); if (i < tries - 1) await sleep(600 * Math.pow(2, i)); }
-  }
-  throw new Error('加载失败 ' + src + '（' + (lastErr && lastErr.message || lastErr) + '）');
+  tries = Math.max(tries || 4, Math.min(HOSTS.length + 1, 6)); let lastErr;
+  if (BOOT.on) { BOOT.total++; bootMsg(); }
+  await rankHosts();
+  await slot();
+  try {
+    for (let i = 0; i < tries; i++) {
+      const host = HOSTS[i % HOSTS.length];
+      try {
+        const t = (await fetchText(mirrorURL(src + '.b64', host) + (i >= HOSTS.length ? '?r=' + i : ''))).trim();
+        if (t.length < 16 || !/^[A-Za-z0-9+/=]+$/.test(t.slice(0, 64))) throw new Error('内容异常');
+        const bin = atob(t), u = new Uint8Array(bin.length); for (let j = 0; j < bin.length; j++) u[j] = bin.charCodeAt(j);
+        if (i && HOSTS[0] !== host) { HOSTS.splice(HOSTS.indexOf(host), 1); HOSTS.unshift(host); } // promote the mirror that worked
+        return u;
+      } catch (e) { lastErr = e; if (i < tries - 1) await sleep(Math.min(4000, 400 * Math.pow(2, i))); }
+    }
+    throw new Error('加载失败 ' + src + '（' + (lastErr && lastErr.message || lastErr) + '）');
+  } finally { unslot(); if (BOOT.on) { BOOT.done++; bootMsg(); } }
 }
 async function assetURL(src) {
   if (!B64MODE || /^data:/.test(src)) return src;
@@ -77,9 +111,13 @@ function maskFrom(im) {
 const SCN = {}; // runtime scenes built from window.SCENE_DEFS
 async function loadAll() {
   const jobs = Object.entries(IMG_FILES).map(async ([k, s]) => { IM[k] = await loadImg(s); });
-  const fg = await fetch('assets/fg.json').then(r => r.json()).catch(() => ({}));
-  const meta = await fetch('assets/v04/mon/meta.json').then(r => r.json()).catch(() => ({}));
-  for (const [id, files] of Object.entries(meta)) { MIMG[id] = []; files.forEach((f, i) => jobs.push(loadImg('assets/v04/mon/' + f).then(im => MIMG[id][i] = im))); }
+  await rankHosts(); const getJSON = async (p) => { for (const h of HOSTS) { try { return JSON.parse(await fetchText(mirrorURL(p, h))); } catch (e) {} } return {}; };
+  const fg = await getJSON('assets/fg.json');
+  const meta = await getJSON('assets/v04/mon/meta.json');
+  const later = {}; // monsters of regions other than the first one load after boot (smaller first download)
+  for (const [id, files] of Object.entries(meta)) { MIMG[id] = []; const reg = id.split('_')[0]; const job = () => Promise.all(files.map((f, i) => loadImg('assets/v04/mon/' + f).then(im => MIMG[id][i] = im)));
+    if (reg === 'grass') jobs.push(job()); else (later[reg] = later[reg] || []).push(job); }
+  LATER_MONS = later;
   for (const [k, f] of Object.entries(STONE_IMG)) jobs.push(loadImg('assets/v04/stones/' + f + '.png').then(im => IM[k] = im).catch(() => {}));
   for (const [key, def] of Object.entries(window.SCENE_DEFS)) {
     const k = def.scale, s = { key, def, k, ww: def.src[0] * k, wh: def.src[1] * k, fg: [], A: def.actor || 1 };
@@ -90,13 +128,17 @@ async function loadAll() {
   }
   await Promise.all(jobs);
   await ensureBg('home');
+  BOOT.on = false;
+  for (const [reg, list] of Object.entries(LATER_MONS)) MONP[reg] = (async () => { for (let a = 0; a < 4; a++) { try { await Promise.all(list.map(f => f())); return; } catch (e) { await sleep(3000); } } })();
 }
+let LATER_MONS = {}; const MONP = {};
+const monsReady = (reg) => MONP[reg] || Promise.resolve();
 // backgrounds are big: load lazily, keep at most 2 decoded
 const bgOrder = [];
 let TILEMAN = null;
 const bgState = {}; // key -> {status:'loading'|'ok'|'low'|'fail', done, total, err}
 const isMobileLike = () => Q.get('low') === '1' ? true : (matchMedia('(pointer: coarse)').matches && Math.min(innerWidth, innerHeight) <= 500 && Math.max(innerWidth, innerHeight) <= 1000);
-async function loadManifest() { if (TILEMAN) return TILEMAN; for (let i = 0; i < 3; i++) { try { TILEMAN = await fetch('assets/tiles/manifest.json' + (i ? '?r=' + i : '')).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }); return TILEMAN; } catch (e) { await sleep(500 * (i + 1)); } } TILEMAN = {}; return TILEMAN; }
+async function loadManifest() { if (TILEMAN) return TILEMAN; for (let i = 0; i < 3; i++) { try { await rankHosts(); TILEMAN = JSON.parse(await fetchText(mirrorURL('assets/tiles/manifest.json', HOSTS[i % HOSTS.length]) + (i >= HOSTS.length ? '?r=' + i : ''))); return TILEMAN; } catch (e) { await sleep(500 * (i + 1)); } } TILEMAN = {}; return TILEMAN; }
 function bgProgress(key) { const st = bgState[key]; const el = document.getElementById('bgload'); if (!el) return; if (!st || st.status === 'ok' || (st.status === 'low' && st.done >= st.total)) { if (!st || st.status !== 'fail') el.classList.add('hidden'); } }
 function setBgUI(key) {
   const el = document.getElementById('bgload'); if (!el) return; const st = bgState[key];
@@ -513,7 +555,8 @@ function camTarget() { const s = sc(), vw = W / zoom, vh = H / zoom; let x = pla
 function go(key, spawnKey, after, delay) {
   if (R.transitioning) return; R.transitioning = true; sfx.whoosh(); closeMenu(); closeCard(); closeDlg();
   const f = $('fade'); f.style.opacity = 1; const t0 = performance.now();
-  ensureBg(key).catch(e => toast('加载失败：' + e.message, 3000, true)).then(() => {
+  const mp = monsReady(SCN[key] && SCN[key].def.region); let mpDone = false; mp.then(() => mpDone = true); setTimeout(() => { if (!mpDone) toast('正在加载该区域的怪物…', 2500); }, 1200);
+  Promise.all([ensureBg(key).catch(e => toast('加载失败：' + e.message, 3000, true)), mp]).then(() => {
     setTimeout(() => { setScene(key, spawnKey); if (after) after(); saveGame(true); setTimeout(() => { f.style.opacity = 0; R.transitioning = false; }, 150); }, Math.max(0, (delay || 480) - (performance.now() - t0)));
   });
 }
@@ -1190,7 +1233,7 @@ const STEP = 1 / 60; let last = 0, acc = 0;
 function frame(t) { let dt = (t - last) / 1000; last = t; if (!(dt > 0)) dt = STEP; dt = Math.min(dt, 0.25); acc += dt; let n = 0; while (acc >= STEP && n < 8) { if (R.started) update(STEP); acc -= STEP; n++; } if (n >= 8) acc = 0; render(); requestAnimationFrame(frame); }
 async function start(fresh) {
   audioInit(); document.body.classList.add('playing'); G = fresh ? newGame() : (loadSave() || newGame()); G.qc = G.qc || {}; R.started = true; $('title').classList.add('hidden'); closeSettings();
-  if (!SCN[G.scene]) G.scene = 'home'; const s = SCN[G.scene]; await ensureBg(G.scene);
+  if (!SCN[G.scene]) G.scene = 'home'; const s = SCN[G.scene]; await Promise.all([ensureBg(G.scene), monsReady(s.def.region)]);
   setScene(G.scene, 'start', G.x != null ? { x: G.x * s.k, y: G.y * s.k } : null); R.duskShown = phase() >= 0.66;
   if (fresh) { saveGame(true); setTimeout(() => toast('欢迎回家！走出南边的拱门，去草原找小花吧', 3000), 500); } else toast('继续冒险 · 第 ' + G.day + ' 天', 2000);
 }
@@ -1203,5 +1246,5 @@ loadAll().then(() => {
   window.game = { get G() { return G; }, R, player, pet, cam, SCN, ITEMS, MON, setScene, go, ensureBg, interact, candidates, talk, collect, catchStart, catchTry, catchEnd, catchSelect, eat, quickEat, quickPotion, cycleStone, faint, saveGame, loadSave, start,
     phase, advanceDlg, endDlg, openPanel, closePanel, renderPanel, toggleMap, cottageMenu, penMenu, plotAct, closeMenu, closeCard, chapterDone, give, attack, roll, damageMon, killMon, startFight, endFight, gainXp, update, render,
     walkable: (x, y) => walkable(sc(), x, y), canStand: (x, y) => canStand(sc(), x, y, FOOT), objective, questList };
-}).catch(e => { $('loadMsg').textContent = '加载失败：' + e.message; console.error(e); });
+}).catch(e => { BOOT.on = false; const el = $('loadMsg'); el.textContent = '加载失败：' + e.message + ' '; const b = document.createElement('button'); b.className = 'btn sm'; b.textContent = '点此重试'; b.onclick = () => location.reload(); el.appendChild(b); console.error(e); });
 })();
