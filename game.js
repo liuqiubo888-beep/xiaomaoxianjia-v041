@@ -1,4 +1,263 @@
-[... earlier output omitted: 260 lines, 20679 characters dropped from the start ...]
+(() => {
+'use strict';
+/* ================= core ================= */
+const $ = id => document.getElementById(id);
+const canvas = $('c'), ctx = canvas.getContext('2d');
+const Q = new URLSearchParams(location.search);
+const OUT = '#2b1a10', FONT = '"PingFang SC","Microsoft YaHei","Noto Sans CJK SC",sans-serif';
+const DAY = Number(Q.get('day')) || 300;      // seconds per in-game day
+const GROW = Number(Q.get('grow')) || 90;     // seconds for a crop to ripen
+const SAVE_KEY = 'xmx_v04_save', SET_KEY = 'xmx_v04_settings';
+let W = 0, H = 0, DPR = 1, zoom = 1;
+function resize() { DPR = Math.min(devicePixelRatio || 1, 2); W = innerWidth; H = innerHeight; canvas.width = Math.round(W * DPR); canvas.height = Math.round(H * DPR); zoom = Q.get('zoom') ? Number(Q.get('zoom')) : Math.max(0.55, Math.min(1.3, H / 700)); }
+addEventListener('resize', resize); resize();
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+const rnd = (a, b) => a + Math.random() * (b - a);
+const pick = a => a[Math.floor(Math.random() * a.length)];
+
+/* ================= data ================= */
+const { ITEMS, MON, SHOP, STONES, CATS } = window.DATA;
+const CRIT = { moss: { n: '苔藓团子', sit: 'petSit', walk: 'petWalk', sleep: 'petSleep', w: 54, walkFacesRight: true } };
+const IMG_FILES = {
+  girlFront: 'assets/g3_0.png', girlSide: 'assets/g3_1.png', girlBack: 'assets/g3_2.png',
+  petSit: 'assets/pet_sit.png', petWalk: 'assets/pet_walk.png', petSleep: 'assets/pet_sleep.png',
+  chief: 'assets/chief_0.png', npcgirl: 'assets/npcgirl_0.png', merchant: 'assets/merchant_0.png', merchantWalk: 'assets/merchant_1.png',
+  npcSnow: 'assets/npc_snow.png', npcLava: 'assets/npc_lava.png', icons: 'assets/icons.png'
+};
+const STONE_IMG = { stone_g: 'green', stone_b: 'blue', stone_p: 'purple', stone_o: 'orange', stone_r: 'red' };
+const IM = {}, MIMG = {};
+window.assetURL = (s) => assetURL(s);
+const B64MODE = /\.xhtml($|[?#])/i.test(location.pathname) || /[?&]b64=1/.test(location.search);
+const b64cache = {};
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const assetFail = {}; // src -> last error
+// ---- China-friendly asset loading: mirror hosts, limited concurrency, stall (not total) timeout, boot progress ----
+const BOOT = { on: true, total: 0, done: 0, bytes: 0 };
+function bootMsg() { if (!BOOT.on) return; const el = document.getElementById('loadMsg'); if (!el) return; const p = BOOT.total ? Math.min(99, Math.floor(BOOT.done / BOOT.total * 100)) : 0; el.textContent = '加载中… ' + p + '%（已下载 ' + (BOOT.bytes / 1048576).toFixed(1) + ' MB）'; }
+const JSD = /^\/gh\//.test(location.pathname);
+const MIRROR_DEFAULT = ['testingcf.jsdelivr.net', 'gcore.jsdelivr.net', 'cdn.jsdelivr.net', 'jsd.onmicrosoft.cn', 'fastly.jsdelivr.net'];
+let HOSTS = JSD ? [location.host].concat(MIRROR_DEFAULT.filter(h => h !== location.host)) : [location.host];
+let hostsReady = null;
+function rankHosts() { // race a tiny file on every mirror, fastest first
+  if (hostsReady) return hostsReady;
+  if (!JSD) return hostsReady = Promise.resolve(HOSTS);
+  const t0 = performance.now(), times = {};
+  const probes = HOSTS.map(h => { const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null; const tm = setTimeout(() => ctl && ctl.abort(), 6000);
+    return fetch(mirrorURL('data.js', h), ctl ? { signal: ctl.signal } : undefined).then(r => r.ok ? r.text() : Promise.reject(0)).then(t => { if (t.length > 100) times[h] = performance.now() - t0; }).catch(() => {}).finally(() => clearTimeout(tm)); });
+  return hostsReady = Promise.race([Promise.all(probes), sleep(6500)]).then(() => { const ok = HOSTS.filter(h => times[h] != null).sort((a, b) => times[a] - times[b]); HOSTS = ok.concat(HOSTS.filter(h => times[h] == null)); window.ASSET_HOSTS = HOSTS.slice(); return HOSTS; });
+}
+function mirrorURL(src, host) { const u = new URL(src, location.href); if (host) u.host = host; return u.href; }
+let active = 0; const waiters = [];
+async function slot() { if (active >= 6) await new Promise(r => waiters.push(r)); active++; }
+function unslot() { active--; const w = waiters.shift(); if (w) w(); }
+async function fetchText(url) { // abort only when the download stalls for 20s (slow but moving downloads are fine), hard cap 3 min
+  const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null; let stall = null;
+  const kick = () => { if (!ctl) return; clearTimeout(stall); stall = setTimeout(() => ctl.abort(), 20000); };
+  const hard = ctl ? setTimeout(() => ctl.abort(), 180000) : null;
+  try {
+    kick();
+    const r = await fetch(url, ctl ? { signal: ctl.signal } : undefined);
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    if (!r.body || !r.body.getReader || typeof TextDecoder === 'undefined') { const t = await r.text(); BOOT.bytes += t.length; return t; }
+    const rd = r.body.getReader(), dec = new TextDecoder(); let out = '';
+    for (;;) { const { done, value } = await rd.read(); if (done) break; kick(); BOOT.bytes += value.length; out += dec.decode(value, { stream: true }); bootMsg(); }
+    return out + dec.decode();
+  } finally { clearTimeout(stall); if (hard) clearTimeout(hard); }
+}
+async function fetchB64(src, tries) {
+  tries = Math.max(tries || 4, Math.min(HOSTS.length + 1, 6)); let lastErr;
+  if (BOOT.on) { BOOT.total++; bootMsg(); }
+  await rankHosts();
+  await slot();
+  try {
+    for (let i = 0; i < tries; i++) {
+      const host = HOSTS[i % HOSTS.length];
+      try {
+        const t = (await fetchText(mirrorURL(src + '.b64', host) + (i >= HOSTS.length ? '?r=' + i : ''))).trim();
+        if (t.length < 16 || !/^[A-Za-z0-9+/=]+$/.test(t.slice(0, 64))) throw new Error('内容异常');
+        const bin = atob(t), u = new Uint8Array(bin.length); for (let j = 0; j < bin.length; j++) u[j] = bin.charCodeAt(j);
+        if (i && HOSTS[0] !== host) { HOSTS.splice(HOSTS.indexOf(host), 1); HOSTS.unshift(host); } // promote the mirror that worked
+        return u;
+      } catch (e) { lastErr = e; if (i < tries - 1) await sleep(Math.min(4000, 400 * Math.pow(2, i))); }
+    }
+    throw new Error('加载失败 ' + src + '（' + (lastErr && lastErr.message || lastErr) + '）');
+  } finally { unslot(); if (BOOT.on) { BOOT.done++; bootMsg(); } }
+}
+async function assetURL(src) {
+  if (!B64MODE || /^data:/.test(src)) return src;
+  if (b64cache[src]) return b64cache[src];
+  const u = await fetchB64(src);
+  return b64cache[src] = URL.createObjectURL(new Blob([u], { type: /\.jpe?g$/i.test(src) ? 'image/jpeg' : 'image/png' }));
+}
+function loadImgURL(url, label) { return new Promise((res, rej) => { const im = new Image(); im.onload = () => { if (!im.naturalWidth) return rej(new Error('解码失败 ' + label)); res(im); }; im.onerror = () => rej(new Error('加载失败 ' + label)); im.src = url; }); }
+async function loadImgRetry(src, tries) {
+  tries = tries || 3; let err;
+  for (let i = 0; i < tries; i++) {
+    try {
+      if (B64MODE) { const u = await fetchB64(src, 3); const url = URL.createObjectURL(new Blob([u], { type: /\.jpe?g$/i.test(src) ? 'image/jpeg' : 'image/png' })); try { return await loadImgURL(url, src); } catch (e) { URL.revokeObjectURL(url); throw e; } }
+      return await loadImgURL(src + (i ? '?r=' + i : ''), src);
+    } catch (e) { err = e; await sleep(500 * (i + 1)); }
+  }
+  throw err;
+}
+function loadImg(src) { return assetURL(src).then(url => new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => rej(new Error('加载失败 ' + src)); im.src = url; })); }
+function maskFrom(im) {
+  const c = document.createElement('canvas'); c.width = im.width; c.height = im.height;
+  const g = c.getContext('2d', { willReadFrequently: true }); g.drawImage(im, 0, 0);
+  const d = g.getImageData(0, 0, im.width, im.height).data, m = new Uint8Array(im.width * im.height);
+  for (let i = 0; i < m.length; i++) m[i] = d[i * 4] > 128 ? 1 : 0;
+  return { w: im.width, h: im.height, d: m };
+}
+const SCN = {}; // runtime scenes built from window.SCENE_DEFS
+async function loadAll() {
+  const jobs = Object.entries(IMG_FILES).map(async ([k, s]) => { IM[k] = await loadImg(s); });
+  await rankHosts(); const getJSON = async (p) => { for (const h of HOSTS) { try { return JSON.parse(await fetchText(mirrorURL(p, h))); } catch (e) {} } return {}; };
+  const fg = await getJSON('assets/fg.json');
+  const meta = await getJSON('assets/v04/mon/meta.json');
+  const later = {}; // monsters of regions other than the first one load after boot (smaller first download)
+  for (const [id, files] of Object.entries(meta)) { MIMG[id] = []; const reg = id.split('_')[0]; const job = () => Promise.all(files.map((f, i) => loadImg('assets/v04/mon/' + f).then(im => MIMG[id][i] = im)));
+    if (reg === 'grass') jobs.push(job()); else (later[reg] = later[reg] || []).push(job); }
+  LATER_MONS = later;
+  for (const [k, f] of Object.entries(STONE_IMG)) jobs.push(loadImg('assets/v04/stones/' + f + '.png').then(im => IM[k] = im).catch(() => {}));
+  for (const [key, def] of Object.entries(window.SCENE_DEFS)) {
+    const k = def.scale, s = { key, def, k, ww: def.src[0] * k, wh: def.src[1] * k, fg: [], A: def.actor || 1 };
+    SCN[key] = s;
+    jobs.push(loadImg(def.mask).then(im => s.mask = maskFrom(im)));
+    if (def.hot) jobs.push(loadImg(def.hot).then(im => s.hot = maskFrom(im)));
+    for (const p of (fg[def.fgKey] || [])) jobs.push(loadImg('assets/' + p.f).then(im => s.fg.push({ im, x: p.x * k, y: p.y * k, w: p.w * k, h: p.h * k, base: p.base * k })));
+  }
+  await Promise.all(jobs);
+  await ensureBg('home');
+  BOOT.on = false;
+  for (const [reg, list] of Object.entries(LATER_MONS)) MONP[reg] = (async () => { for (let a = 0; a < 4; a++) { try { await Promise.all(list.map(f => f())); return; } catch (e) { await sleep(3000); } } })();
+}
+let LATER_MONS = {}; const MONP = {};
+const monsReady = (reg) => MONP[reg] || Promise.resolve();
+// backgrounds are big: load lazily, keep at most 2 decoded
+const bgOrder = [];
+let TILEMAN = null;
+const bgState = {}; // key -> {status:'loading'|'ok'|'low'|'fail', done, total, err}
+const isMobileLike = () => Q.get('low') === '1' ? true : (matchMedia('(pointer: coarse)').matches && Math.min(innerWidth, innerHeight) <= 500 && Math.max(innerWidth, innerHeight) <= 1000);
+async function loadManifest() { if (TILEMAN) return TILEMAN; for (let i = 0; i < 3; i++) { try { await rankHosts(); TILEMAN = JSON.parse(await fetchText(mirrorURL('assets/tiles/manifest.json', HOSTS[i % HOSTS.length]) + (i >= HOSTS.length ? '?r=' + i : ''))); return TILEMAN; } catch (e) { await sleep(500 * (i + 1)); } } TILEMAN = {}; return TILEMAN; }
+function bgProgress(key) { const st = bgState[key]; const el = document.getElementById('bgload'); if (!el) return; if (!st || st.status === 'ok' || (st.status === 'low' && st.done >= st.total)) { if (!st || st.status !== 'fail') el.classList.add('hidden'); } }
+function setBgUI(key) {
+  const el = document.getElementById('bgload'); if (!el) return; const st = bgState[key];
+  if (!st || R.scene && key !== R.scene) { el.classList.add('hidden'); return; }
+  if (st.status === 'ok') { el.classList.add('hidden'); return; }
+  el.classList.remove('hidden');
+  if (st.status === 'fail') el.innerHTML = '地图背景加载失败 <button id="bgRetry">点此重试</button>';
+  else el.textContent = '地图加载中… ' + (st.total ? Math.floor(st.done / st.total * 100) : 0) + '%';
+  const b = document.getElementById('bgRetry'); if (b) b.onclick = () => { bgState[key] = null; s_reset(key); ensureBg(key).catch(() => {}); };
+}
+function s_reset(key) { const s = SCN[key]; if (s && s.bg && s.bg.failed) s.bg = null; }
+async function ensureBg(key) {
+  const s = SCN[key];
+  if (s.bg && !s.bg.failed && (s.bg.complete || s.bg.loading)) { bgOrder.splice(bgOrder.indexOf(key), 1); bgOrder.push(key); if (s.bg.failedTiles && !s.bg.loading) retryTiles(key); return; }
+  if (s.bgPromise) return s.bgPromise;
+  s.bgPromise = (async () => {
+    const man = await loadManifest(); const info = man[s.def.bg];
+    const st = bgState[key] = { status: 'loading', done: 0, total: info ? info.tiles.length : 1 };
+    setBgUI(key);
+    const bg = { tiled: true, w: 0, h: 0, tiles: [], low: null, complete: false, loading: true, failed: false, failedTiles: false };
+    s.bg = bg;
+    if (!info) { // no tiles: fall back to the single image
+      try { const im = await loadImgRetry(s.def.bg); bg.single = im; bg.w = im.naturalWidth; bg.h = im.naturalHeight; bg.complete = true; st.status = 'ok'; st.done = 1; }
+      catch (e) { bg.failed = true; st.status = 'fail'; st.err = e.message; }
+      bg.loading = false; setBgUI(key); if (bg.failed) throw new Error(st.err); return;
+    }
+    bg.w = info.w; bg.h = info.h;
+    // low-res preview first (small file) so the map is never blank while tiles load
+    try { bg.low = await loadImgRetry(info.low, 3); st.status = 'low'; } catch (e) { st.err = e.message; }
+    setBgUI(key);
+    bgOrder.push(key);
+    const lowOnly = isMobileLike() && Q.get('hd') !== '1';
+    if (lowOnly && bg.low) { bg.complete = true; bg.loading = false; st.status = 'ok'; st.done = st.total; setBgUI(key); }
+    else {
+      const job = loadTiles(key, info, bg, st);
+      if (!bg.low) { await job; if (!bg.complete) { bg.failed = true; bg.loading = false; st.status = 'fail'; setBgUI(key); throw new Error(st.err || '地图加载失败'); } }
+      else job.catch(() => {});
+    }
+    while (bgOrder.length > 2) { const old = bgOrder.shift(); if (old !== R.scene && old !== key) { const o = SCN[old]; if (o.bg) { o.bg = null; o.bgPromise = null; } } else bgOrder.push(old); if (bgOrder.length <= 2) break; }
+  })();
+  try { await s.bgPromise; } finally { s.bgPromise = null; }
+}
+async function loadTiles(key, info, bg, st) {
+  const res = new Array(info.tiles.length); let idx = 0, fails = 0;
+  const worker = async () => { while (idx < info.tiles.length) { const i = idx++; const t = info.tiles[i]; try { const im = await loadImgRetry(t.f, 3); res[i] = { im, x: t.x, y: t.y, w: t.w, h: t.h }; } catch (e) { fails++; st.err = e.message; } st.done++; setBgUI(key); } };
+  await Promise.all([worker(), worker(), worker()]);
+  bg.loading = false;
+  if (!fails) { bg.tiles = res; bg.complete = true; bg.failedTiles = false; st.status = 'ok'; }
+  else { bg.tiles = res.filter(Boolean); bg.failedTiles = true; st.status = bg.low ? 'low' : 'fail'; if (!bg.low && bg.tiles.length) { bg.complete = false; } }
+  setBgUI(key);
+  if (fails) setTimeout(() => { if (bg.failedTiles && !bg.loading && SCN[key].bg === bg) retryTiles(key); }, 8000);
+}
+setInterval(() => { const key = R.scene; if (!key) return; const s = SCN[key]; if (s && s.bg && s.bg.failed && !s.bgPromise) { s.bg = null; bgState[key] = null; ensureBg(key).catch(() => {}); } }, 10000);
+function retryTiles(key) { const s = SCN[key]; loadManifest().then(man => { const info = man[s.def.bg]; if (info && s.bg) { s.bg.loading = true; loadTiles(key, info, s.bg, bgState[key] || (bgState[key] = { status: 'low', done: 0, total: info.tiles.length })); } }); }
+function drawBg(s) {
+  const bg = s.bg; if (!bg) return false;
+  if (!bg.tiled) { ctx.drawImage(bg, 0, 0, s.ww, s.wh); return true; }
+  const sx = s.ww / bg.w, sy = s.wh / bg.h;
+  if (bg.complete && bg.tiles.length) { for (const t of bg.tiles) ctx.drawImage(t.im, t.x * sx, t.y * sy, t.w * sx + 0.6, t.h * sy + 0.6); return true; }
+  if (bg.low) ctx.drawImage(bg.low, 0, 0, s.ww, s.wh);
+  if (bg.tiles.length) for (const t of bg.tiles) ctx.drawImage(t.im, t.x * sx, t.y * sy, t.w * sx + 0.6, t.h * sy + 0.6);
+  return !!(bg.low || bg.tiles.length);
+}
+const sample = (m, s, x, y) => { if (!m) return 0; const mx = Math.floor(x / s.k), my = Math.floor(y / s.k); if (mx < 0 || my < 0 || mx >= m.w || my >= m.h) return 0; return m.d[my * m.w + mx]; };
+const LOCK = 1; // arena lock radius = painted ring × LOCK (rings in the art are small vs. characters)
+function inArena(a, x, y, shrink, mul) { const s = sc(), m = mul || 1, sh = (shrink || 0) / s.k; return ((x / s.k - a.c[0]) / (a.r[0] * m - sh)) ** 2 + ((y / s.k - a.c[1]) / (a.r[1] * m - sh * 0.5)) ** 2 <= 1; }
+function walkable(s, x, y) { return !!sample(s.mask, s, x, y); }
+const FOOT = [[0, 0], [10, 0], [-10, 0], [0, 5], [0, -5], [7, 4], [-7, 4], [7, -4], [-7, -4]]; // v0.4.3: smaller foot box (was ±13×±7) so narrow stairs/paths/bridges don't snag
+const PFOOT = [[0, 0], [9, 0], [-9, 0], [0, 5], [0, -5]];
+function canStand(s, x, y, pts) { for (const [dx, dy] of pts) if (!walkable(s, x + dx, y + dy)) return false; return true; }
+function playerCan(s, x, y) { if (!canStand(s, x, y, FOOT)) return false; return true; }
+// v0.4.3 forgiving movement: sub-steps, then full move -> axis slide -> rotated slide along walls (diagonal input never sticks on corners/stair edges)
+function stepSlide(s, o, dx, dy) {
+  if (playerCan(s, o.x + dx, o.y + dy)) { o.x += dx; o.y += dy; return true; }
+  let mv = false; if (dx && playerCan(s, o.x + dx, o.y)) { o.x += dx; mv = true; } if (dy && playerCan(s, o.x, o.y + dy)) { o.y += dy; mv = true; }
+  if (mv) return true;
+  const l = Math.hypot(dx, dy); if (l < 1e-6) return false; const ux = dx / l, uy = dy / l;
+  for (const a of [0.4, -0.4, 0.8, -0.8, 1.2, -1.2, 1.5, -1.5]) { const c = Math.cos(a), sn = Math.sin(a), vx = (ux * c - uy * sn) * l, vy = (ux * sn + uy * c) * l; if (playerCan(s, o.x + vx, o.y + vy)) { o.x += vx; o.y += vy; return true; } }
+  return false;
+}
+function slideMove(s, o, dx, dy) { const len = Math.hypot(dx, dy); if (len < 1e-6) return false; const n = Math.max(1, Math.ceil(len / 2.5)), sx = dx / n, sy = dy / n; let moved = false; for (let i = 0; i < n; i++) { if (stepSlide(s, o, sx, sy)) moved = true; else break; } return moved; }
+function snap(s, o, pts) {
+  if (canStand(s, o.x, o.y, pts)) return o;
+  for (let r = 4; r < 400; r += 4) for (let a = 0; a < 6.283; a += 0.25) { const x = o.x + Math.cos(a) * r, y = o.y + Math.sin(a) * r * 0.8; if (canStand(s, x, y, pts)) { o.x = x; o.y = y; return o; } }
+  return o;
+}
+function pip(pt, poly) { let c = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const [xi, yi] = poly[i], [xj, yj] = poly[j]; if (((yi > pt[1]) !== (yj > pt[1])) && (pt[0] < (xj - xi) * (pt[1] - yi) / (yj - yi) + xi)) c = !c; } return c; }
+
+/* ================= state ================= */
+let G = null; // persistent (saved)
+function newGame() {
+  return { v: 4, scene: 'home', x: null, y: null, hp: 100, food: 90, coins: 30, lv: 1, xp: 0,
+    inv: { onigiri: 3, potion: 2, seed_rice: 2, seed_carrot: 2, stone_g: 4, staff1: 1 }, equip: { weapon: 'staff1', armor: null },
+    pets: [], party: -1, stoneSel: 'stone_g',
+    q: { q1: 'none', q2: 'none', qj: 'none', qs: 'none', ql: 'none' }, bossDone: {}, unlocked: { home: true, grass: true }, visited: { home: true },
+    checkpoint: { scene: 'home', at: 'bed', name: '家里' }, day: 1, dayT: 0, plots: [null, null, null, null], gathered: {}, cooked: 0, chapter: false,
+    kills: {}, stats: { faint: 0, caught: 0, harvest: 0, kills: 0 }, tips: {} };
+}
+const SET = Object.assign({ sfx: true, bgm: true }, JSON.parse(localStorage.getItem(SET_KEY) || '{}'));
+const R = { started: false, scene: null, transitioning: false, cooldown: 0, ui: null, dlg: null, menu: null, catchG: null, time: 0, idleT: 0,
+  npcs: [], mons: [], gath: [], extras: [], penCrits: [], shots: [], aoes: [], fight: null, hurtT: 0, warnT: {}, flash: 0, shake: 0, combatT: 0, hitstop: 0 };
+const player = { x: 0, y: 0, face: 'front', flip: false, t: 0, moving: false, dirx: 0, diry: 1, atkT: 0, atkCd: 0, rollT: 0, rollCd: 0, inv: 0, kx: 0, ky: 0, hitList: null };
+const pet = { x: 0, y: 0, ph: 0, moving: false, flip: false, sleeping: false, wake: 0, cd: 1 };
+const cam = { x: 0, y: 0 };
+let particles = [], floaters = [], bubbleRects = [];
+const sc = () => SCN[R.scene];
+const AS = () => (sc() && sc().A) || 1;
+const has = (k, n) => (G.inv[k] || 0) >= (n || 1);
+function give(k, n) { G.inv[k] = (G.inv[k] || 0) + (n || 1); }
+function take(k, n) { G.inv[k] = Math.max(0, (G.inv[k] || 0) - (n || 1)); if (!G.inv[k]) delete G.inv[k]; }
+const maxHp = () => 100 + (G.lv - 1) * 12;
+const atkPow = () => (ITEMS[G.equip.weapon] ? ITEMS[G.equip.weapon].atk : 6) + (G.lv - 1) * 1.5;
+const defPow = () => G.equip.armor && ITEMS[G.equip.armor] ? ITEMS[G.equip.armor].def : 0;
+const xpNeed = lv => 30 + lv * lv * 14;
+function saveGame(silent) {
+  if (!G) return; G.scene = R.scene; G.x = player.x / sc().k; G.y = player.y / sc().k;
+  try { localStorage.setItem(SAVE_KEY, JSON.stringify(G)); if (!silent) toast('已存档 ✓', 1200); } catch (e) { toast('存档失败', 1500, true); }
+}
+function loadSave() { try { const g = JSON.parse(localStorage.getItem(SAVE_KEY) || 'null'); if (g && g.v === 4) { const n = newGame(); const o = Object.assign(n, g); o.q = Object.assign(newGame().q, g.q); return o; } } catch (e) {} return null; }
 
 /* ================= input ================= */
 const keys = {}; const joy = { x: 0, y: 0 };
