@@ -29,12 +29,42 @@ const IM = {}, MIMG = {};
 window.assetURL = (s) => assetURL(s);
 const B64MODE = /\.xhtml($|[?#])/i.test(location.pathname) || /[?&]b64=1/.test(location.search);
 const b64cache = {};
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const assetFail = {}; // src -> last error
+async function fetchB64(src, tries) {
+  tries = tries || 4; let lastErr;
+  for (let i = 0; i < tries; i++) {
+    const ctl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = ctl ? setTimeout(() => ctl.abort(), 25000) : null;
+    try {
+      const r = await fetch(src + '.b64' + (i ? '?r=' + i : ''), ctl ? { signal: ctl.signal, cache: i ? 'reload' : 'default' } : undefined);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const t = (await r.text()).trim();
+      if (t.length < 16 || !/^[A-Za-z0-9+/=]+$/.test(t.slice(0, 64))) throw new Error('内容异常');
+      const bin = atob(t), u = new Uint8Array(bin.length); for (let j = 0; j < bin.length; j++) u[j] = bin.charCodeAt(j);
+      // verify the image actually decodes (catches truncated downloads)
+      if (timer) clearTimeout(timer);
+      return u;
+    } catch (e) { lastErr = e; if (timer) clearTimeout(timer); if (i < tries - 1) await sleep(600 * Math.pow(2, i)); }
+  }
+  throw new Error('加载失败 ' + src + '（' + (lastErr && lastErr.message || lastErr) + '）');
+}
 async function assetURL(src) {
   if (!B64MODE || /^data:/.test(src)) return src;
   if (b64cache[src]) return b64cache[src];
-  const t = (await fetch(src + '.b64').then(r => { if (!r.ok) throw new Error('加载失败 ' + src); return r.text(); })).trim();
-  const bin = atob(t), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  const u = await fetchB64(src);
   return b64cache[src] = URL.createObjectURL(new Blob([u], { type: /\.jpe?g$/i.test(src) ? 'image/jpeg' : 'image/png' }));
+}
+function loadImgURL(url, label) { return new Promise((res, rej) => { const im = new Image(); im.onload = () => { if (!im.naturalWidth) return rej(new Error('解码失败 ' + label)); res(im); }; im.onerror = () => rej(new Error('加载失败 ' + label)); im.src = url; }); }
+async function loadImgRetry(src, tries) {
+  tries = tries || 3; let err;
+  for (let i = 0; i < tries; i++) {
+    try {
+      if (B64MODE) { const u = await fetchB64(src, 3); const url = URL.createObjectURL(new Blob([u], { type: /\.jpe?g$/i.test(src) ? 'image/jpeg' : 'image/png' })); try { return await loadImgURL(url, src); } catch (e) { URL.revokeObjectURL(url); throw e; } }
+      return await loadImgURL(src + (i ? '?r=' + i : ''), src);
+    } catch (e) { err = e; await sleep(500 * (i + 1)); }
+  }
+  throw err;
 }
 function loadImg(src) { return assetURL(src).then(url => new Promise((res, rej) => { const im = new Image(); im.onload = () => res(im); im.onerror = () => rej(new Error('加载失败 ' + src)); im.src = url; })); }
 function maskFrom(im) {
@@ -63,10 +93,72 @@ async function loadAll() {
 }
 // backgrounds are big: load lazily, keep at most 2 decoded
 const bgOrder = [];
+let TILEMAN = null;
+const bgState = {}; // key -> {status:'loading'|'ok'|'low'|'fail', done, total, err}
+const isMobileLike = () => Q.get('low') === '1' ? true : (matchMedia('(pointer: coarse)').matches && Math.min(innerWidth, innerHeight) <= 500 && Math.max(innerWidth, innerHeight) <= 1000);
+async function loadManifest() { if (TILEMAN) return TILEMAN; for (let i = 0; i < 3; i++) { try { TILEMAN = await fetch('assets/tiles/manifest.json' + (i ? '?r=' + i : '')).then(r => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }); return TILEMAN; } catch (e) { await sleep(500 * (i + 1)); } } TILEMAN = {}; return TILEMAN; }
+function bgProgress(key) { const st = bgState[key]; const el = document.getElementById('bgload'); if (!el) return; if (!st || st.status === 'ok' || (st.status === 'low' && st.done >= st.total)) { if (!st || st.status !== 'fail') el.classList.add('hidden'); } }
+function setBgUI(key) {
+  const el = document.getElementById('bgload'); if (!el) return; const st = bgState[key];
+  if (!st || R.scene && key !== R.scene) { el.classList.add('hidden'); return; }
+  if (st.status === 'ok') { el.classList.add('hidden'); return; }
+  el.classList.remove('hidden');
+  if (st.status === 'fail') el.innerHTML = '地图背景加载失败 <button id="bgRetry">点此重试</button>';
+  else el.textContent = '地图加载中… ' + (st.total ? Math.floor(st.done / st.total * 100) : 0) + '%';
+  const b = document.getElementById('bgRetry'); if (b) b.onclick = () => { bgState[key] = null; s_reset(key); ensureBg(key).catch(() => {}); };
+}
+function s_reset(key) { const s = SCN[key]; if (s && s.bg && s.bg.failed) s.bg = null; }
 async function ensureBg(key) {
-  const s = SCN[key]; if (s.bg) { bgOrder.splice(bgOrder.indexOf(key), 1); bgOrder.push(key); return; }
-  s.bg = await loadImg(s.def.bg); bgOrder.push(key);
-  while (bgOrder.length > 2) { const old = bgOrder.shift(); if (old !== R.scene) SCN[old].bg = null; else bgOrder.push(old); if (bgOrder.length <= 2) break; }
+  const s = SCN[key];
+  if (s.bg && !s.bg.failed && (s.bg.complete || s.bg.loading)) { bgOrder.splice(bgOrder.indexOf(key), 1); bgOrder.push(key); if (s.bg.failedTiles && !s.bg.loading) retryTiles(key); return; }
+  if (s.bgPromise) return s.bgPromise;
+  s.bgPromise = (async () => {
+    const man = await loadManifest(); const info = man[s.def.bg];
+    const st = bgState[key] = { status: 'loading', done: 0, total: info ? info.tiles.length : 1 };
+    setBgUI(key);
+    const bg = { tiled: true, w: 0, h: 0, tiles: [], low: null, complete: false, loading: true, failed: false, failedTiles: false };
+    s.bg = bg;
+    if (!info) { // no tiles: fall back to the single image
+      try { const im = await loadImgRetry(s.def.bg); bg.single = im; bg.w = im.naturalWidth; bg.h = im.naturalHeight; bg.complete = true; st.status = 'ok'; st.done = 1; }
+      catch (e) { bg.failed = true; st.status = 'fail'; st.err = e.message; }
+      bg.loading = false; setBgUI(key); if (bg.failed) throw new Error(st.err); return;
+    }
+    bg.w = info.w; bg.h = info.h;
+    // low-res preview first (small file) so the map is never blank while tiles load
+    try { bg.low = await loadImgRetry(info.low, 3); st.status = 'low'; } catch (e) { st.err = e.message; }
+    setBgUI(key);
+    bgOrder.push(key);
+    const lowOnly = isMobileLike() && Q.get('hd') !== '1';
+    if (lowOnly && bg.low) { bg.complete = true; bg.loading = false; st.status = 'ok'; st.done = st.total; setBgUI(key); }
+    else {
+      const job = loadTiles(key, info, bg, st);
+      if (!bg.low) { await job; if (!bg.complete) { bg.failed = true; bg.loading = false; st.status = 'fail'; setBgUI(key); throw new Error(st.err || '地图加载失败'); } }
+      else job.catch(() => {});
+    }
+    while (bgOrder.length > 2) { const old = bgOrder.shift(); if (old !== R.scene && old !== key) { const o = SCN[old]; if (o.bg) { o.bg = null; o.bgPromise = null; } } else bgOrder.push(old); if (bgOrder.length <= 2) break; }
+  })();
+  try { await s.bgPromise; } finally { s.bgPromise = null; }
+}
+async function loadTiles(key, info, bg, st) {
+  const res = new Array(info.tiles.length); let idx = 0, fails = 0;
+  const worker = async () => { while (idx < info.tiles.length) { const i = idx++; const t = info.tiles[i]; try { const im = await loadImgRetry(t.f, 3); res[i] = { im, x: t.x, y: t.y, w: t.w, h: t.h }; } catch (e) { fails++; st.err = e.message; } st.done++; setBgUI(key); } };
+  await Promise.all([worker(), worker(), worker()]);
+  bg.loading = false;
+  if (!fails) { bg.tiles = res; bg.complete = true; bg.failedTiles = false; st.status = 'ok'; }
+  else { bg.tiles = res.filter(Boolean); bg.failedTiles = true; st.status = bg.low ? 'low' : 'fail'; if (!bg.low && bg.tiles.length) { bg.complete = false; } }
+  setBgUI(key);
+  if (fails) setTimeout(() => { if (bg.failedTiles && !bg.loading && SCN[key].bg === bg) retryTiles(key); }, 8000);
+}
+setInterval(() => { const key = R.scene; if (!key) return; const s = SCN[key]; if (s && s.bg && s.bg.failed && !s.bgPromise) { s.bg = null; bgState[key] = null; ensureBg(key).catch(() => {}); } }, 10000);
+function retryTiles(key) { const s = SCN[key]; loadManifest().then(man => { const info = man[s.def.bg]; if (info && s.bg) { s.bg.loading = true; loadTiles(key, info, s.bg, bgState[key] || (bgState[key] = { status: 'low', done: 0, total: info.tiles.length })); } }); }
+function drawBg(s) {
+  const bg = s.bg; if (!bg) return false;
+  if (!bg.tiled) { ctx.drawImage(bg, 0, 0, s.ww, s.wh); return true; }
+  const sx = s.ww / bg.w, sy = s.wh / bg.h;
+  if (bg.complete && bg.tiles.length) { for (const t of bg.tiles) ctx.drawImage(t.im, t.x * sx, t.y * sy, t.w * sx + 0.6, t.h * sy + 0.6); return true; }
+  if (bg.low) ctx.drawImage(bg.low, 0, 0, s.ww, s.wh);
+  if (bg.tiles.length) for (const t of bg.tiles) ctx.drawImage(t.im, t.x * sx, t.y * sy, t.w * sx + 0.6, t.h * sy + 0.6);
+  return !!(bg.low || bg.tiles.length);
 }
 const sample = (m, s, x, y) => { if (!m) return 0; const mx = Math.floor(x / s.k), my = Math.floor(y / s.k); if (mx < 0 || my < 0 || mx >= m.w || my >= m.h) return 0; return m.d[my * m.w + mx]; };
 const LOCK = 1; // arena lock radius = painted ring × LOCK (rings in the art are small vs. characters)
@@ -1063,12 +1155,17 @@ function drawLighting() {
   if (R.flash > 0) { ctx.globalAlpha = R.flash * 1.4; ctx.fillStyle = 'rgba(255,60,30,.5)'; ctx.fillRect(0, 0, cw, ch); }
   ctx.restore();
 }
+function drawBgMissing(s) { // never silently blank: show a notice + retry
+  const el = document.getElementById('bgload'); if (el && R.scene === s.key) { const st = bgState[s.key]; if (!st || st.status !== 'loading') { el.classList.remove('hidden'); if (!st || st.status === 'fail') { el.innerHTML = '地图背景加载失败 <button id="bgRetry">点此重试</button>'; const b = document.getElementById('bgRetry'); if (b && !b._on) { b._on = 1; b.onclick = () => { bgState[s.key] = null; if (s.bg && s.bg.failed) s.bg = null; ensureBg(s.key).catch(() => {}); }; } } } }
+}
 function render() {
   ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.fillStyle = '#9fc8c0'; ctx.fillRect(0, 0, canvas.width, canvas.height);
-  if (!R.started || !sc()) { const hb = SCN.home && SCN.home.bg; if (hb) { const s2 = Math.max(canvas.width / hb.width, canvas.height / hb.height); ctx.drawImage(hb, (canvas.width - hb.width * s2) / 2, (canvas.height - hb.height * s2) / 2, hb.width * s2, hb.height * s2); } return; }
+  if (!R.started || !sc()) { const hb = SCN.home && SCN.home.bg; if (hb) { const hw = hb.tiled ? hb.w : hb.width, hh = hb.tiled ? hb.h : hb.height; const s2 = Math.max(canvas.width / hw, canvas.height / hh); ctx.save(); ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.translate((canvas.width - hw * s2) / 2, (canvas.height - hh * s2) / 2); ctx.scale(s2, s2);
+      if (!hb.tiled) ctx.drawImage(hb, 0, 0); else { if (hb.low && !(hb.complete && hb.tiles.length)) ctx.drawImage(hb.low, 0, 0, hw, hh); const list = hb.complete && hb.tiles.length ? hb.tiles : hb.tiles; for (const t of list) ctx.drawImage(t.im, t.x, t.y, t.w + 0.6, t.h + 0.6); if (!hb.low && !hb.tiles.length && hb.single) ctx.drawImage(hb.single, 0, 0); }
+      ctx.restore(); } return; }
   const s = sc(), k = DPR * zoom, shx = R.shake ? rnd(-R.shake, R.shake) : 0, shy = R.shake ? rnd(-R.shake, R.shake) : 0;
   ctx.setTransform(k, 0, 0, k, (-cam.x + shx) * k, (-cam.y + shy) * k); ctx.imageSmoothingEnabled = true; ctx.imageSmoothingQuality = 'high';
-  if (s.bg) ctx.drawImage(s.bg, 0, 0, s.ww, s.wh);
+  if (!drawBg(s)) drawBgMissing(s);
   if (Q.get('debug') === '1') { if (!s.dbg) { const c = document.createElement('canvas'); c.width = s.mask.w; c.height = s.mask.h; const g = c.getContext('2d'), id = g.createImageData(c.width, c.height); for (let i = 0; i < s.mask.d.length; i++) { if (!s.mask.d[i]) { id.data[i * 4] = 255; id.data[i * 4 + 3] = 110; } } g.putImageData(id, 0, 0); s.dbg = c; } ctx.drawImage(s.dbg, 0, 0, s.ww, s.wh);
     ctx.save(); ctx.strokeStyle = '#00f'; ctx.lineWidth = 3; for (const z of s.def.zones || []) { ctx.beginPath(); ctx.ellipse(z.x * s.k, z.y * s.k, z.r * s.k, z.r * s.k * 0.6, 0, 0, 7); ctx.stroke(); } ctx.restore(); }
   drawIcePath(s);
