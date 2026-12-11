@@ -877,10 +877,10 @@ function trTick(key) { const el = $('trload'); if (!el || el.classList.contains(
   $('trText').textContent = '正在前往「' + name + '」… ' + Math.min(99, pct) + '%（最多再等 ' + secs + ' 秒）'; $('trBar').firstChild.style.width = Math.min(99, pct) + '%'; }
 setInterval(() => { if (R.trActive && R.transitioning) trTick(R.trKey); }, 250);
 function endTransition(id) { if (id !== R.trId) return false; R.trActive = false; trUI(false); return true; }
-setInterval(() => { if (!R.goQ || !R.started) return; if (performance.now() - R.goQ.t > 60000) { R.goQ = null; return; } if (R.transitioning || R.dying) return; const q = R.goQ; R.goQ = null; try { go(q.key, q.spawnKey, q.after, q.delay); } catch (e) { console.warn('queued go', e); } }, 120);
+setInterval(() => { if (R.dying && !R.transitioning && !R.goQ && R.started && performance.now() - (R.dyingT || 0) > 4000) { recoverDying(); } if (!R.goQ || !R.started) return; if (performance.now() - R.goQ.t > 60000) { R.goQ = null; return; } if (R.transitioning) return; if (R.dying && !R.goQ.prio) return; const q = R.goQ; R.goQ = null; try { go(q.key, q.spawnKey, q.after, q.delay, q.prio); } catch (e) { console.warn('queued go', e); } }, 120);
 function cancelTransition(why) { if (!R.trActive) return; R.trId++; R.trActive = false; trUI(false); const f = $('fade'); f.style.opacity = 0; R.transitioning = false; WD.trT = 0; if (why === 'watchdog') toast('地图加载太久，已回到原来的地方', 2000, true); }
-function go(key, spawnKey, after, delay) {
-  if (R.transitioning) { R.goQ = { key, spawnKey, after, delay, t: performance.now() }; return; } // v0.4.8: queue instead of dropping; latest request wins
+function go(key, spawnKey, after, delay, prio) {
+  if (R.transitioning || (R.dying && !prio)) { if (R.goQ && R.goQ.prio && !prio) return; R.goQ = { key, spawnKey, after, delay, prio, t: performance.now() }; return; } // v0.4.9: queue (never drop); a respawn (prio) is never replaced and never waits for dying; other requests wait for the respawn // v0.4.8: queue instead of dropping; latest request wins
   R.transitioning = true; const id = R.trId = (R.trId || 0) + 1; R.trActive = true; R.trKey = key; R.trT0 = performance.now(); sfx.whoosh(); closeMenu(); closeCard(); closeDlg();
   const f = $('fade'); f.style.opacity = 1;
   const mp = monsReady(SCN[key] && SCN[key].def.region); let mpDone = false; mp.then(() => mpDone = true); setTimeout(() => { if (!mpDone && id === R.trId) toast('正在加载该区域的怪物…', 2500); }, 1200);
@@ -927,14 +927,15 @@ function updateDay(dt) {
   if (p >= 1) newDay(sc().def.outdoor ? '天亮了！熬过了一整夜…… 第 ' + (G.day + 1) + ' 天' : '新的一天开始了！');
 }
 function hurtRaw(n) { G.hp = Math.max(0, G.hp - n); if (G.hp <= 0 && !R.transitioning && !R.dying) faint(); }
+function recoverDying() { R.dying = false; R.dyingT = 0; G.hp = Math.max(G.hp, Math.round(maxHp() * 0.7)); G.food = Math.max(G.food, 40); player.inv = 2; toast('你晕倒了，休息了一会儿后醒来', 3000, true); }
 function faint() {
-  R.dying = true; G.stats.faint++; const lost = Math.floor(G.coins * 0.15); G.coins -= lost; sfx.night();
+  R.dying = true; R.dyingT = performance.now(); G.stats.faint++; const lost = Math.floor(G.coins * 0.15); G.coins -= lost; sfx.night();
   if (R.fight) endFight(false);
   const cp = G.checkpoint; R.transitioning = false; clearKeys();
   setTimeout(() => go(cp.scene, cp.at, () => {
-    G.hp = Math.round(maxHp() * 0.7); G.food = Math.max(G.food, 40); R.dying = false; player.inv = 2;
+    R.dyingT = 0; G.hp = Math.round(maxHp() * 0.7); G.food = Math.max(G.food, 40); R.dying = false; player.inv = 2;
     setTimeout(() => toast('你晕倒了……在「' + cp.name + '」醒来' + (lost ? '，掉了 ' + lost + ' 金币' : ''), 4200, true), 400);
-  }, 900), 500);
+  }, 900, true), 500); // v0.4.9: respawn has priority (was dropped when a travel was already running -> player stuck in dying state)
 }
 
 /* ================= interactions ================= */
