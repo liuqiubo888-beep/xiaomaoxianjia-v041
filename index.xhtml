@@ -1,0 +1,81 @@
+<!DOCTYPE html>
+<html xmlns="http://www.w3.org/1999/xhtml" lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover" />
+<title>小冒险家 · v0.4.1</title>
+<link rel="icon" href="data:," />
+<link rel="stylesheet" href="style.css" />
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hud">
+  <div class="panel" id="stats">
+    <div class="bar"><span class="lb">❤</span><div class="tr"><div id="hpF" class="f hp"></div></div><b id="hpN">100</b></div>
+    <div class="bar"><span class="lb">🍙</span><div class="tr"><div id="fdF" class="f fd"></div></div><b id="fdN">100</b></div>
+    <div class="bar"><span class="lb lv" id="lvN">Lv1</span><div class="tr thin"><div id="xpF" class="f xp"></div></div><b id="xpN">0%</b></div>
+    <div class="coins"><img id="coinIc" alt="" /><b id="coinN">0</b><span id="gear"></span></div>
+  </div>
+  <div class="panel" id="quest"><div class="qt">当前目标 <small>（L 任务日志）</small></div><div id="questText"></div></div>
+</div>
+<div id="topR">
+  <div class="panel small" id="daybar"><span id="dayN">第1天</span><span class="ic">☀️</span><div id="track"><div id="fill"></div><div id="dot"></div></div><span class="ic">🌙</span></div>
+  <div class="btns"><div class="panel small" id="place"></div><button class="panel small" id="bagBtn" title="背包 (I/Tab)">🎒</button><button class="panel small" id="qBtn" title="任务日志 (L)">📜</button><button class="panel small" id="mapBtn" title="世界地图 (M)">🗺</button><button class="panel small" id="setBtn" title="暂停 (Esc/P)">⏸</button></div>
+</div>
+<div id="bossbar" class="panel hidden"><div id="bossName"></div><div class="tr"><div id="bossF"></div></div></div>
+<div id="quick">
+  <button class="qs" id="qs1" title="1 吃饭团"><span class="k">1</span><canvas width="80" height="80"></canvas><b>0</b></button>
+  <button class="qs" id="qs2" title="2 喝药水"><span class="k">2</span><canvas width="80" height="80"></canvas><b>0</b></button>
+  <button class="qs" id="qs3" title="3 切换捕捉石"><span class="k">3</span><canvas width="80" height="80"></canvas><b>0</b></button>
+</div>
+<div id="prompt" class="panel small hidden"></div>
+<div id="toast" class="panel small hidden"></div>
+<div id="tip" class="panel small hidden"></div>
+<div id="dlg" class="panel hidden"><div id="dlgName"></div><div id="dlgText"></div><div id="dlgChoices"></div><div id="dlgNext">▼ E / 点击继续</div></div>
+<div id="card" class="ovl hidden"><div class="panel box" id="cardBox"><div id="cardTitle" class="ttl"></div><div id="cardBody"></div><button class="btn" id="cardClose">知道啦</button></div></div>
+<div id="menu" class="ovl hidden"><div class="panel box" id="menuBox"><div id="menuTitle" class="ttl"></div><div id="menuSub"></div><div id="menuList"></div><button class="btn sm gray" id="menuClose">关闭 (Esc)</button></div></div>
+<div id="panel" class="ovl hidden"><div class="panel box" id="panelBox">
+  <div class="head"><span class="ttl" id="pTitle"></span><button class="btn sm" id="pClose">关闭 ✕</button></div>
+  <div id="pTabs"></div><div id="pBody"></div>
+</div></div>
+<div id="catch" class="ovl hidden"><div class="panel box" id="catchBox">
+  <div class="ttl" id="catchTitle">捕捉！</div><div id="catchSub"></div>
+  <div id="cstones"></div>
+  <div id="cstage" class="hidden"><div id="cbar"><div id="czone"></div><div id="cptr"></div></div><div id="ctries"></div></div>
+  <div class="row2 c"><button class="btn" id="catchBtn">扔出！</button><button class="btn gray sm" id="catchCancel">放弃 (Esc)</button></div>
+</div></div>
+<div id="wmap" class="ovl hidden"><div class="panel box" id="wmapBox">
+  <div class="head"><span class="ttl">世界地图 · 选择区域</span><button class="btn sm" id="wmapClose">关闭 ✕</button></div>
+  <div id="wmapImg"><img id="wmapPic" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==" alt="世界地图" /><div id="wlinks"></div></div>
+  <div id="wmapSub">点击已解锁的区域即可快速旅行到它的启程石台。</div>
+</div></div>
+<div id="settings" class="ovl hidden"><div class="panel box" id="setBox">
+  <div class="ttl">暂停</div>
+  <label class="opt"><input type="checkbox" id="optSfx" checked="checked" /> 音效</label>
+  <label class="opt"><input type="checkbox" id="optBgm" checked="checked" /> 背景音乐（程序生成）</label>
+  <div class="keys">移动 WASD/方向键 · 攻击 J/鼠标左键 · 翻滚 K/Shift · 互动/捕捉 E/空格<br />背包 I/Tab · 任务 L · 地图 M · 快捷栏 1/2/3 · 暂停 Esc/P</div>
+  <div class="row2"><button class="btn sm" id="setClose">继续游戏</button><button class="btn sm" id="saveBtn">立即存档</button><button class="btn sm gray" id="qBtn2">任务日志</button><button class="btn sm gray" id="toTitle">回到标题</button></div>
+</div></div>
+<div id="chapter" class="ovl hidden"><div class="panel box" id="chapBox">
+  <div class="big">第二章完成</div><div id="chapSub">攀登浮空群岛</div><div id="chapStats"></div>
+  <button class="btn" id="chapClose">继续游玩</button>
+</div></div>
+<div id="touch"><div id="stick"><div id="knob"></div></div>
+  <button id="atkBtn" class="btn round">攻击</button><button id="rollBtn" class="btn round small">翻滚</button><button id="act" class="btn round small">互动</button>
+</div>
+<div id="fade"></div>
+<div id="title" class="ovl"><div class="panel box" id="titleBox">
+  <h1>小冒险家</h1><p class="sub">v0.4.1 · 第二章：攀登浮空群岛</p>
+  <div id="titleBtns"><button class="btn" id="contBtn">继续</button><button class="btn" id="newBtn">新游戏</button><button class="btn gray" id="titleSet">设置</button></div>
+  <ul>
+    <li>移动 <b>WASD</b> · 攻击 <b>J/左键</b> · 翻滚 <b>K/Shift</b> · 互动/捕捉 <b>E</b> · 快捷栏 <b>1/2/3</b></li>
+    <li>背包 <b>I</b> · 任务 <b>L</b> · 地图 <b>M</b> · 暂停 <b>Esc</b>。把怪物打到 25% 以下，按 E 扔捕捉石！</li>
+  </ul>
+  <div id="loadMsg">加载中…</div>
+</div></div>
+<script src="data.js"></script>
+<script src="scenes.js"></script>
+<script src="game.js"></script>
+<script src="cdnfix.js"></script>
+</body>
+</html>

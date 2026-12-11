@@ -1,0 +1,162 @@
+{
+"grass_1": [
+"grass_1.png"
+],
+"grass_2": [
+"grass_2.png"
+],
+"grass_3": [
+"grass_3.png"
+],
+"grass_4": [
+"grass_4.png"
+],
+"grass_5": [
+"grass_5.png"
+],
+"grass_6": [
+"grass_6.png"
+],
+"grass_7": [
+"grass_7.png"
+],
+"jungle_1": [
+"jungle_1_0.png",
+"jungle_1_1.png",
+"jungle_1_2.png",
+"jungle_1_3.png",
+"jungle_1_4.png",
+"jungle_1_5.png"
+],
+"jungle_2": [
+"jungle_2.png"
+],
+"jungle_3": [
+"jungle_3.png"
+],
+"jungle_4": [
+"jungle_4.png"
+],
+"jungle_5": [
+"jungle_5.png"
+],
+"jungle_6": [
+"jungle_6.png"
+],
+"jungle_7": [
+"jungle_7.png"
+],
+"elf_1": [
+"elf_1.png"
+],
+"elf_2": [
+"elf_2.png"
+],
+"elf_3": [
+"elf_3.png"
+],
+"elf_4": [
+"elf_4.png"
+],
+"elf_5": [
+"elf_5.png"
+],
+"elf_6": [
+"elf_6.png"
+],
+"elf_7": [
+"elf_7.png"
+],
+"desert_1": [
+"desert_1.png"
+],
+"desert_2": [
+"desert_2.png"
+],
+"desert_3": [
+"desert_3.png"
+],
+"desert_4": [
+"desert_4.png"
+],
+"desert_5": [
+"desert_5.png"
+],
+"desert_6": [
+"desert_6.png"
+],
+"desert_7": [
+"desert_7.png"
+],
+"snow_1": [
+"snow_1.png"
+],
+"snow_2": [
+"snow_2.png"
+],
+"snow_3": [
+"snow_3.png"
+],
+"snow_4": [
+"snow_4.png"
+],
+"snow_5": [
+"snow_5.png"
+],
+"snow_6": [
+"snow_6.png"
+],
+"snow_7": [
+"snow_7.png"
+],
+"lava_1": [
+"lava_1_0.png",
+"lava_1_1.png",
+"lava_1_2.png",
+"lava_1_3.png",
+"lava_1_4.png",
+"lava_1_5.png"
+],
+"lava_2": [
+"lava_2.png"
+],
+"lava_3": [
+"lava_3.png"
+],
+"lava_4": [
+"lava_4.png"
+],
+"lava_5": [
+"lava_5.png"
+],
+"lava_6": [
+"lava_6.png"
+],
+"lava_7": [
+"lava_7.png"
+],
+"swamp_1": [
+"swamp_1_0.png",
+"swamp_1_1.png",
+"swamp_1_2.png",
+"swamp_1_3.png"
+],
+"swamp_2": [
+"swamp_2.png"
+],
+"swamp_3": [
+"swamp_3.png"
+],
+"swamp_4": [
+"swamp_4.png"
+],
+"swamp_5": [
+"swamp_5.png"
+],
+"swamp_6": [
+"swamp_6.png"
+],
+"swamp_7": [
+"swamp_7.png"
+]
+}
