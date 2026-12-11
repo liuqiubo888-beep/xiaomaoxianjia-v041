@@ -250,3 +250,12 @@ body.touch #prompt{bottom:calc(150px + env(safe-area-inset-bottom))}
  #toast{top:24%;font-size:16px;max-width:86vw}
 }
 body:has(#catch:not(.hidden)) #toast,body:has(#shop:not(.hidden)) #toast,body:has(#menu:not(.hidden)) #toast{top:auto;bottom:calc(12px + env(safe-area-inset-bottom))}
+
+/* ===== v0.4.7 transition loading overlay (N2) ===== */
+#trload{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);z-index:45;padding:16px 22px;min-width:260px;max-width:86vw;text-align:center;font-weight:900;font-size:16px}
+#trload.hidden{display:none}
+#trBar{height:12px;border:2px solid #2b1a10;border-radius:8px;background:#fff6df;margin:10px 0 12px;overflow:hidden}
+#trBar i{display:block;height:100%;width:0;background:#ffb13b;transition:width .25s}
+#dlgChoices .queued{outline:3px solid #ffb13b}
+
+#dlgChoices .guard{opacity:.55;filter:grayscale(.4)}

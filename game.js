@@ -132,8 +132,8 @@ async function loadAll() {
   for (const [id, files] of Object.entries(meta)) { MIMG[id] = []; const reg = id.split('_')[0]; MONAT[id] = files.map(f => 'mon_' + f.replace(/\.\w+$/, '')); if (!USED.has(reg)) continue;
     const sJob = () => Promise.all(files.map((f, i) => loadImg('assets/v04/mon/' + f).then(im => MIMG[id][i] = im)));
     const job = ANIM_ON ? () => Promise.all(MONAT[id].map(loadAt)).then(() => { if (!MONAT[id].every(n => AT[n])) return sJob(); }) : sJob;
-    if (reg === 'grass' && ANIM_ON) { jobs.push(job()); } // static art only needed for UI icons once atlases work
-    else if (reg === 'grass') jobs.push(job()); else (later[reg] = later[reg] || []).push(job); }
+    if (reg === 'grass') { (later[reg] = later[reg] || []).push(job); } // v0.4.7: grass monsters load when the grass map is entered (go/start await monsReady)
+    else (later[reg] = later[reg] || []).push(job); }
   LATER_MONS = later;
   for (const [k, f] of Object.entries(STONE_IMG)) jobs.push(loadImg('assets/v04/stones/' + f + '.png').then(im => IM[k] = im).catch(() => {}));
   for (const [key, def] of Object.entries(window.SCENE_DEFS)) {
@@ -149,6 +149,7 @@ async function loadAll() {
   await ensureBg('home');
   BOOT.on = false;
 }
+function homeHD() { const s = SCN.home; if (!s || !s.bg || !s.bg.low || !s.bg.lowOnly || s.bg.tiles.length || s.bg.loading || isMobileLike() && Q.get('hd') !== '1') return; loadManifest().then(man => { const info = man[s.def.bg]; if (info && s.bg && !s.bg.tiles.length) { s.bg.loading = true; bgState.home = bgState.home || { status: 'low', done: 0, total: info.tiles.length }; loadTiles('home', info, s.bg, bgState.home); } }); }
 let LATER_MONS = {}; const MONP = {};
 function startMons(reg) { if (MONP[reg]) return MONP[reg]; const list = LATER_MONS[reg]; if (!list) return Promise.resolve(); return MONP[reg] = (async () => { for (let a = 0; a < 4; a++) { try { await Promise.all(list.map(f => f())); return; } catch (e) { await sleep(3000); } } })(); }
 const monsReady = (reg) => reg ? startMons(reg) : Promise.resolve();
@@ -166,6 +167,7 @@ function setBgUI(key) {
   if (st.status === 'ok') { el.classList.add('hidden'); return; }
   el.classList.remove('hidden');
   if (st.status === 'fail') el.innerHTML = '地图背景加载失败 <button id="bgRetry">点此重试</button>';
+  else if (st.status === 'low') el.textContent = '低清地图可玩 · 高清加载中 ' + (st.total ? Math.floor((st.ok || 0) / st.total * 100) : 0) + '%' + (st.done > (st.ok || 0) ? '（部分高清图块稍后自动重试）' : '');
   else el.textContent = '地图加载中… ' + (st.total ? Math.floor((st.ok || 0) / st.total * 100) : 0) + '%' + (st.done > (st.ok || 0) ? '（' + (st.done - (st.ok || 0)) + ' 块失败，稍后自动重试）' : '');
   const b = document.getElementById('bgRetry'); if (b) b.onclick = () => { bgState[key] = null; s_reset(key); ensureBg(key).catch(() => {}); };
 }
@@ -190,8 +192,8 @@ async function ensureBg(key) {
     try { bg.low = await loadImgRetry(info.low, 3); st.status = 'low'; } catch (e) { st.err = e.message; }
     setBgUI(key);
     if (!bgOrder.includes(key)) bgOrder.push(key);
-    const lowOnly = isMobileLike() && Q.get('hd') !== '1';
-    if (lowOnly && bg.low) { bg.complete = true; bg.loading = false; st.status = 'ok'; st.done = st.ok = st.total; setBgUI(key); }
+    const lowOnly = (isMobileLike() && Q.get('hd') !== '1') || (key === 'home' && !R.started && Q.get('hd') !== '1'); // v0.4.7: title screen only needs the low-res home map
+    if (lowOnly && bg.low) { bg.complete = true; bg.loading = false; st.status = 'ok'; st.done = st.ok = st.total; bg.lowOnly = key === 'home' && !R.started; setBgUI(key); }
     else {
       const job = loadTiles(key, info, bg, st);
       if (!bg.low) { await job; if (!bg.complete) { bg.failed = true; bg.loading = false; st.status = 'fail'; setBgUI(key); throw new Error(st.err || '地图加载失败'); } }
@@ -202,12 +204,12 @@ async function ensureBg(key) {
   try { await s.bgPromise; } finally { s.bgPromise = null; }
 }
 async function loadTiles(key, info, bg, st) {
-  const res = new Array(info.tiles.length); let idx = 0, fails = 0;
+  const res = new Array(info.tiles.length); let idx = 0, fails = 0; st.done = 0; st.ok = 0; st.err = null;
   const worker = async () => { while (idx < info.tiles.length) { const i = idx++; const t = info.tiles[i]; try { const im = await loadImgRetry(t.f, 3); res[i] = { im, x: t.x, y: t.y, w: t.w, h: t.h }; st.ok = (st.ok || 0) + 1; } catch (e) { fails++; st.err = e.message; } st.done++; setBgUI(key); } };
   await Promise.all([worker(), worker(), worker()]);
   bg.loading = false;
   if (!fails) { bg.tiles = res; bg.complete = true; bg.failedTiles = false; st.status = 'ok'; }
-  else { bg.tiles = res.filter(Boolean); bg.failedTiles = true; st.status = bg.low ? 'low' : 'fail'; if (!bg.low && bg.tiles.length) { bg.complete = false; } }
+  else { bg.tiles = res.map((t, i) => t || (bg.tiles && bg.tiles[i]) || null).filter(Boolean); fails = info.tiles.length - bg.tiles.length; bg.failedTiles = fails > 0; st.status = bg.low ? 'low' : 'fail'; if (!bg.low && bg.tiles.length) { bg.complete = false; } }
   setBgUI(key);
   if (fails) setTimeout(() => { if (bg.failedTiles && !bg.loading && SCN[key].bg === bg) retryTiles(key); }, 8000);
 }
@@ -442,7 +444,7 @@ const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls)
 let toastT = 0;
 function toast(t, ms, warn) { const e = $('toast'); e.textContent = t; e.classList.toggle('warn', !!warn); e.classList.remove('hidden'); e.style.animation = 'none'; void e.offsetWidth; e.style.animation = ''; clearTimeout(toastT); toastT = setTimeout(() => e.classList.add('hidden'), ms || 1600); }
 function warnOnce(key, text, gap) { const t = R.time; if ((R.warnT[key] || -99) + (gap || 12) < t) { R.warnT[key] = t; toast(text, 2400, true); } }
-function openCard(title, body) { R.ui = 'card'; $('cardTitle').textContent = title; $('cardBody').textContent = body; $('card').classList.remove('hidden'); sfx.open(); clearKeys(); }
+function openCard(title, body) { R.ui = 'card'; $('cardTitle').textContent = title; $('cardBody').innerHTML = body; $('card').classList.remove('hidden'); sfx.open(); clearKeys(); }
 function closeCard() { if (R.ui !== 'card') return; R.ui = null; $('card').classList.add('hidden'); }
 function openMenu(title, sub, opts) {
   R.menu = { title }; $('menuTitle').textContent = title; $('menuSub').textContent = sub || ''; const L = $('menuList'); L.innerHTML = '';
@@ -553,7 +555,7 @@ const rarOf = k => (ITEMS[k] && ITEMS[k].r) || 1;
 const rarCol = k => RARE[rarOf(k)].c;
 const enhName = k => ITEMS[k].n + ((G.enh && G.enh[k]) ? ' +' + G.enh[k] : '');
 function statLine(k, withEnh) { const it = ITEMS[k], f = key => withEnh === false ? (it[key] || 0) : gstat(k, key), out = [];
-  if (f('atk')) out.push('攻击 ' + f('atk')); if (f('def')) out.push('防御 ' + f('def')); if (f('hp')) out.push('生命 +' + f('hp'));
+  if (f('atk')) out.push('攻击 ' + f('atk')); if (f('def')) out.push('防御 ' + f('def')); if (f('hp')) out.push('生命 +' + f('hp')); if (it.eat) out.push('饱腹 +' + it.eat);
   if (f('crit')) out.push('暴击 +' + f('crit') + '%'); if (it.spd) out.push('移速 +' + Math.round(it.spd * 100) + '%'); if (it.rng) out.push('射程 +' + Math.round(it.rng * 100) + '%');
   if (it.wt === 'bow') out.push('射箭'); return out.join(' · '); }
 function equipItem(k) { const it = ITEMS[k]; if (!it || !it.slot || it.slot === 'acc' || !has(k)) return; fixSave(); G.equip[it.slot] = k; sfx.open(); toast('装备了 ' + enhName(k) + (it.wt === 'bow' ? '（改为射箭）' : ''), 1400); }
@@ -739,7 +741,7 @@ function watchdog() {
   WD.bad = bad ? WD.bad + 0.5 : 0;
   if (WD.bad >= 1) { if (R.ui && !(UI_EL[R.ui] && vis(UI_EL[R.ui]))) { if (UI_EL[R.ui]) $(UI_EL[R.ui]).classList.add('hidden'); fixed += 'ui:' + R.ui + ' '; R.ui = null; }
     if (R.menu && !vis('menu')) { R.menu = null; fixed += 'menu '; } if (R.dlg && !vis('dlg')) { closeDlg(); fixed += 'dlg '; } if (R.catchG && !vis('catch')) { R.catchG = null; fixed += 'catch '; } WD.bad = 0; }
-  if (R.transitioning) { WD.trT += 0.5; if (WD.trT > 45) { R.transitioning = false; $('fade').style.opacity = 0; fixed += 'transition '; WD.trT = 0; } } else WD.trT = 0;
+  if (R.transitioning) { WD.trT += 0.5; if (R.trActive && WD.trT > 20) { cancelTransition('watchdog'); fixed += 'transition '; WD.trT = 0; } else if (!R.trActive && WD.trT > 45) { R.transitioning = false; $('fade').style.opacity = 0; fixed += 'transition '; WD.trT = 0; } } else WD.trT = 0;
   if (!R.dlg) for (const n of R.npcs) n.talking = false;
   if (!R.ui && !R.menu) { const ov = ['panel', 'shop', 'menu', 'wmap'].filter(vis); if (ov.length && !R.dlg) { for (const id of ov) $(id).classList.add('hidden'); fixed += 'orphan:' + ov.join(','); } }
   if (fixed) { WD.fixes++; clearKeys(); joy.x = joy.y = 0; console.warn('[watchdog] released', fixed); toast('界面卡住了，已自动恢复', 1600); }
@@ -797,7 +799,18 @@ function sanitizeSave(o) { const d = newGame(), obj = v => v && typeof v === 'ob
   for (const k of Object.keys(o.inv)) if (!ITEMS[k] || !(o.inv[k] > 0)) delete o.inv[k];
   for (const sl of ['weapon', 'armor', 'ring']) if (o.equip[sl] && !ITEMS[o.equip[sl]]) o.equip[sl] = null; if (o.equip.ring === undefined) o.equip.ring = null;
   if (o.party >= o.pets.length) o.party = -1; if (!ITEMS[o.stoneSel]) o.stoneSel = 'stone_g'; if (!o.unlocked.home) o.unlocked.home = true;
-  if (!obj(o.enh)) o.enh = {}; if (!obj(o.regKills)) o.regKills = {}; if (o.x != null && !isFinite(o.x)) o.x = o.y = null; return o; }
+  if (!obj(o.enh)) o.enh = {}; if (!obj(o.regKills)) o.regKills = {}; if (o.x != null && !isFinite(o.x)) o.x = o.y = null; if (o.y != null && !isFinite(o.y)) o.x = o.y = null;
+  o.lv = clamp(o.lv, 1, 99); o.coins = clamp(o.coins, 0, 9999999); o.day = clamp(Math.floor(o.day), 1, 99999); o.dayT = clamp(o.dayT, 0, 1e6);
+  o.food = clamp(o.food, 0, 100); o.hp = clamp(o.hp, 1, 100 + (o.lv - 1) * 12 + 500); o.xp = clamp(Math.floor(o.xp), 0, 1e7);
+  for (const k of Object.keys(o.inv)) o.inv[k] = Math.min(9999, Math.floor(o.inv[k]));
+  if (!SCN[o.checkpoint.scene]) o.checkpoint = d.checkpoint; return o; }
+function spawnSavedPos() { // N3: a saved position must be finite, inside the map and standable; otherwise use the checkpoint / spawn
+  const s = SCN[G.scene]; buildScene(G.scene);
+  const ok = (x, y) => isFinite(x) && isFinite(y) && x >= 0 && y >= 0 && x <= s.ww && y <= s.wh && canStand(s, x, y, FOOT);
+  if (G.x != null && G.y != null && ok(G.x * s.k, G.y * s.k)) return { x: G.x * s.k, y: G.y * s.k };
+  if (G.x == null && G.y == null) return null;
+  const cp = G.checkpoint; if (cp && cp.scene === G.scene) { const p = P(s, Array.isArray(cp.at) ? cp.at : (s.def.spawns[cp.at] || s.def.spawns.start)); if (p && ok(p.x, p.y)) { G.x = p.x / s.k; G.y = p.y / s.k; return { x: p.x, y: p.y }; } }
+  G.x = G.y = null; console.warn('[save] invalid position, using spawn'); return null; }
 function caveVisit(o) { if (G.caveDay === G.day) return openCard('大树洞', '今天已经在树洞里找过东西啦，明天再来看看吧。<br/>树洞最深处被粗藤蔓堵住了……（第三章开放）');
   G.caveDay = G.day; const pool = [['ore', 1], ['herb', 2], ['stone_g', 1], ['potion', 1], ['whet', 1], ['m_grass_1', 2]], got = [pool[G.day % pool.length], pool[(G.day * 3 + 1) % pool.length]]; const coins = 8 + (G.day * 7) % 15;
   G.coins += coins; for (const [k, n] of got) give(k, n); sfx.reward(); saveGame(true);
@@ -805,8 +818,9 @@ function caveVisit(o) { if (G.caveDay === G.day) return openCard('大树洞', '�
 /* dialogue (with optional choices on the last line) */
 function say(name, lines, end, npc, choices) { R.dlg = { name, lines, i: 0, end, npc, choices }; if (npc) npc.talking = true; showDlg(); clearKeys(); sfx.talk(); }
 function showDlg() { const d = R.dlg; $('dlgName').textContent = d.name; $('dlgText').textContent = d.lines[d.i]; $('dlg').classList.remove('hidden');
-  const C = $('dlgChoices'); C.innerHTML = ''; const last = d.i === d.lines.length - 1 && d.choices; if (last) R.chT = performance.now();
-  if (last) d.choices.forEach((c, i) => { const b = el('button', 'btn sm' + (c.gray ? ' gray' : ''), (i + 1) + '. ' + c.t); b.disabled = !!c.dis; b.onclick = ev => { ev.stopPropagation(); if (performance.now() - (R.chT || 0) < 380) return; closeDlg(); c.fn && c.fn(); }; C.appendChild(b); });
+  const C = $('dlgChoices'); C.innerHTML = ''; const last = d.i === d.lines.length - 1 && d.choices; if (last) { R.chT = performance.now(); if (R.chPend) { clearTimeout(R.chPend); R.chPend = null; } }
+  if (last) d.choices.forEach((c, i) => { const b = el('button', 'btn sm' + (c.gray ? ' gray' : ''), (i + 1) + '. ' + c.t); b.disabled = !!c.dis; b.onclick = ev => { ev.stopPropagation(); const pick = () => { if (R.dlg !== d) return; R.chPend = null; closeDlg(); c.fn && c.fn(); }; if (b.disabled) return; pick(); };
+    if (!c.dis) { b.disabled = true; b.classList.add('guard'); setTimeout(() => { if (R.dlg === d) { b.disabled = false; b.classList.remove('guard'); } }, Math.max(0, 220 - (performance.now() - R.chT))); } C.appendChild(b); });
   $('dlgNext').style.display = last ? 'none' : ''; }
 function advanceDlg() { const d = R.dlg; if (!d) return; if (d.choices && d.i === d.lines.length - 1) return; d.i++; if (d.i >= d.lines.length) endDlg(); else { sfx.talk(); showDlg(); } }
 function endDlg() { const d = R.dlg; if (!d) return; closeDlg(); if (d.end) d.end(); }
@@ -855,13 +869,26 @@ function setScene(key, spawnKey, pos) {
 function camTarget() { const s = sc(), vw = W / zoom, vh = H / zoom; let x = player.x - vw / 2, y = player.y - vh / 2 - 40 * AS();
   if (R.fight) { const b = R.fight.boss; x = x * 0.55 + (b.x - vw / 2) * 0.45; y = y * 0.55 + (b.y - vh / 2 - 40) * 0.45; }
   x = s.ww <= vw ? (s.ww - vw) / 2 : clamp(x, 0, s.ww - vw); y = s.wh <= vh ? (s.wh - vh) / 2 : clamp(y, 0, s.wh - vh); return { x, y }; }
+const TR_LIMIT = 13000; // N2: give up (and offer retry / stay) after 13 s instead of ~30 s
+function trUI(on, key) { let el = $('trload'); if (!el) { el = document.createElement('div'); el.id = 'trload'; el.className = 'panel'; el.innerHTML = '<div id="trText"></div><div id="trBar"><i></i></div><button class="btn sm" id="trCancel">取消，留在原地</button>'; document.body.appendChild(el); $('trCancel').onclick = () => cancelTransition('cancel'); } el.classList.toggle('hidden', !on); if (on) trTick(key); }
+function trTick(key) { const el = $('trload'); if (!el || el.classList.contains('hidden')) return; const st = bgState[key], name = (SCN[key] && SCN[key].def.title) || key; let pct = 0;
+  if (st) { if (st.status === 'ok' || st.status === 'low') pct = st.status === 'ok' ? 100 : 60; pct = Math.max(pct, st.total ? Math.floor((st.done || 0) / st.total * 100) : 0); if (st.status === 'low') pct = Math.max(60, Math.min(99, pct)); }
+  const secs = Math.max(0, Math.ceil((TR_LIMIT - (performance.now() - (R.trT0 || performance.now()))) / 1000));
+  $('trText').textContent = '正在前往「' + name + '」… ' + Math.min(99, pct) + '%（最多再等 ' + secs + ' 秒）'; $('trBar').firstChild.style.width = Math.min(99, pct) + '%'; }
+setInterval(() => { if (R.trActive && R.transitioning) trTick(R.trKey); }, 250);
+function endTransition(id) { if (id !== R.trId) return false; R.trActive = false; trUI(false); return true; }
+function cancelTransition(why) { if (!R.trActive) return; R.trId++; R.trActive = false; trUI(false); const f = $('fade'); f.style.opacity = 0; R.transitioning = false; WD.trT = 0; if (why === 'watchdog') toast('地图加载太久，已回到原来的地方', 2000, true); }
 function go(key, spawnKey, after, delay) {
-  if (R.transitioning) return; R.transitioning = true; sfx.whoosh(); closeMenu(); closeCard(); closeDlg();
-  const f = $('fade'); f.style.opacity = 1; const t0 = performance.now();
-  const mp = monsReady(SCN[key] && SCN[key].def.region); let mpDone = false; mp.then(() => mpDone = true); setTimeout(() => { if (!mpDone) toast('正在加载该区域的怪物…', 2500); }, 1200);
-  Promise.all([ensureBg(key).then(() => true, e => e), mp]).then(([bgRes]) => {
-    if (bgRes !== true && !bgDrawable(SCN[key])) { f.style.opacity = 0; R.transitioning = false; openMenu('地图加载失败', '网络不太好，「' + (SCN[key].def.title || key) + '」的地图没下载下来。你还在原地，可以重试。', [{ label: '重试', fn: () => { bgState[key] = null; s_reset(key); go(key, spawnKey, after, delay); } }, { label: '先留在这里', gray: true, fn: () => {} }]); return; }
-    setTimeout(() => { setScene(key, spawnKey); if (after) after(); saveGame(true); setTimeout(() => { f.style.opacity = 0; R.transitioning = false; }, 150); }, Math.max(0, (delay || 480) - (performance.now() - t0)));
+  if (R.transitioning) return; R.transitioning = true; const id = R.trId = (R.trId || 0) + 1; R.trActive = true; R.trKey = key; R.trT0 = performance.now(); sfx.whoosh(); closeMenu(); closeCard(); closeDlg();
+  const f = $('fade'); f.style.opacity = 1;
+  const mp = monsReady(SCN[key] && SCN[key].def.region); let mpDone = false; mp.then(() => mpDone = true); setTimeout(() => { if (!mpDone && id === R.trId) toast('正在加载该区域的怪物…', 2500); }, 1200);
+  setTimeout(() => { if (id === R.trId && R.trActive) trUI(true, key); }, 350);
+  let timer = null; const limit = new Promise(res => { timer = setTimeout(() => res('timeout'), TR_LIMIT); });
+  Promise.race([Promise.all([ensureBg(key).then(() => true, e => e), mp]), limit]).catch(e => [e]).then(([bgRes]) => {
+    clearTimeout(timer); if (id !== R.trId) return; // cancelled / superseded: never switch scene afterwards
+    endTransition(id);
+    if ((bgRes !== true && !bgDrawable(SCN[key])) || bgRes === 'timeout' && !bgDrawable(SCN[key])) { f.style.opacity = 0; R.transitioning = false; openMenu('地图加载失败', '网络不太好，「' + (SCN[key].def.title || key) + '」的地图没下载下来。你还在原地，可以重试。', [{ label: '重试', fn: () => { bgState[key] = null; s_reset(key); go(key, spawnKey, after, delay); } }, { label: '先留在这里', gray: true, fn: () => {} }]); return; }
+    setTimeout(() => { if (id !== R.trId) return; setScene(key, spawnKey); if (after) after(); saveGame(true); setTimeout(() => { if (id !== R.trId) return; f.style.opacity = 0; R.transitioning = false; }, 150); }, Math.max(0, (delay || 480) - (performance.now() - R.trT0)));
   });
 }
 
@@ -1657,8 +1684,8 @@ async function start(fresh) {
   try {
   audioInit(); document.body.classList.add('playing'); G = fresh ? newGame() : (loadSave() || newGame()); G.qc = G.qc || {}; R.started = true; $('title').classList.add('hidden'); closeSettings();
   if (!SCN[G.scene]) G.scene = 'home'; const s = SCN[G.scene]; await Promise.all([ensureBg(G.scene), monsReady(s.def.region)]);
-  setScene(G.scene, 'start', G.x != null ? { x: G.x * s.k, y: G.y * s.k } : null); R.duskShown = phase() >= 0.66;
-  if (fresh) { saveGame(true); setTimeout(() => toast('欢迎回家！走出南边的拱门，去草原找小花吧', 3000), 500); } else toast('继续冒险 · 第 ' + G.day + ' 天', 2000);
+  setScene(G.scene, 'start', spawnSavedPos()); R.duskShown = phase() >= 0.66;
+  setTimeout(homeHD, 1500); monsReady('grass').catch(() => {}); if (fresh) { saveGame(true); setTimeout(() => toast('欢迎回家！走出南边的拱门，去草原找小花吧', 3000), 500); } else toast('继续冒险 · 第 ' + G.day + ' 天', 2000);
   } catch (e) { console.error(e); R.started = false; document.body.classList.remove('playing'); $('title').classList.remove('hidden'); const el = $('loadMsg'); el.textContent = '进入游戏失败：' + e.message + ' '; const b = document.createElement('button'); b.className = 'btn sm'; b.textContent = '点此重试'; b.onclick = () => { el.textContent = ''; start(fresh); }; el.appendChild(b); }
   finally { R.booting = false; }
 }
